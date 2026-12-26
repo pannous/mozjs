@@ -6,6 +6,8 @@
 
 #include "mozilla/DebugOnly.h"
 
+#include "jsapi.h"
+
 #include "gc/Tracer.h"
 #include "js/CharacterEncoding.h"
 #include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
@@ -23,12 +25,11 @@
 #include "vm/StringType.h"
 #include "vm/TypedArrayObject.h"
 #include "vm/Uint8Clamped.h"
-#include "wasm/WasmMetadata.h"  // CodeMetadata, NameSection
-#include "wasm/WasmModuleTypes.h"   // TypeFieldNamesMap, FieldNameMap, Name
 
 #include "gc/BufferAllocator-inl.h"
 #include "gc/GCContext-inl.h"  // GCContext::removeCellMemory
 #include "gc/ObjectKind-inl.h"
+#include "vm/JSAtomUtils-inl.h"  // IndexToId
 #include "vm/JSContext-inl.h"
 
 using namespace js;
@@ -67,24 +68,48 @@ const ObjectOps WasmGcObject::objectOps_ = {
     nullptr,                                     // funToString
 };
 
+// The index of the struct field or array element that JS names by `id`, if any.
+static mozilla::Maybe<uint32_t> PropertyIndex(const WasmGcObject& obj,
+                                              PropertyKey id) {
+  uint32_t index;
+  if (!IdIsIndex(id, &index)) {
+    return obj.is<WasmStructObject>() && id.isAtom()
+               ? obj.typeDef().fieldIndexByName(id.toAtom())
+               : mozilla::Nothing();
+  }
+  size_t length = obj.is<WasmStructObject>()
+                      ? obj.typeDef().structType().fields_.length()
+                      : obj.as<WasmArrayObject>().numElements_;
+  return index < length ? mozilla::Some(index) : mozilla::Nothing();
+}
+
+static FieldType PropertyType(const WasmGcObject& obj, uint32_t index) {
+  if (obj.is<WasmStructObject>()) {
+    return obj.typeDef().structType().fields_[index];
+  }
+  const ArrayType& arrayType = obj.typeDef().arrayType();
+  return FieldType(arrayType.elementType(), arrayType.isMutable());
+}
+
+static bool WasmGcObjectToString(JSContext* cx, unsigned argc, Value* vp) {
+  CallArgs args = CallArgsFromVp(argc, vp);
+  JSString* result = JS_NewStringCopyZ(cx, "[WasmGcStruct]");
+  if (!result) {
+    return false;
+  }
+  args.rval().setString(result);
+  return true;
+}
+
 /* static */
 bool WasmGcObject::obj_lookupProperty(JSContext* cx, HandleObject obj,
                                       HandleId id, MutableHandleObject objp,
                                       PropertyResult* propp) {
-
-  // Check if this is a valid field index for the GC object
-  Rooted<WasmGcObject*> gcObj(cx, &obj->as<WasmGcObject>());
-  PropOffset offset;
-  StorageType type;
-
-  if (lookUpProperty(cx, gcObj, id, &offset, &type)) {
-    // Property exists - mark as computed/proxy property
+  if (PropertyIndex(obj->as<WasmGcObject>(), id)) {
     objp.set(obj);
     propp->setProxyProperty();
     return true;
   }
-
-  // Property not found
   objp.set(nullptr);
   propp->setNotFound();
   return true;
@@ -100,82 +125,29 @@ bool WasmGcObject::obj_defineProperty(JSContext* cx, HandleObject obj,
 
 bool WasmGcObject::obj_hasProperty(JSContext* cx, HandleObject obj, HandleId id,
                                    bool* foundp) {
-  // Check if this is a valid field index for the GC object
-  Rooted<WasmGcObject*> gcObj(cx, &obj->as<WasmGcObject>());
-  PropOffset offset;
-  StorageType type;
-
-  *foundp = lookUpProperty(cx, gcObj, id, &offset, &type);
+  *foundp = PropertyIndex(obj->as<WasmGcObject>(), id).isSome();
   return true;
 }
 
 bool WasmGcObject::obj_getProperty(JSContext* cx, HandleObject obj,
                                    HandleValue receiver, HandleId id,
                                    MutableHandleValue vp) {
-
-  // Enable direct property access to WASM GC struct fields from JavaScript
   Rooted<WasmGcObject*> gcObj(cx, &obj->as<WasmGcObject>());
+  mozilla::Maybe<uint32_t> index = PropertyIndex(*gcObj, id);
+  if (index && PropertyType(*gcObj, *index).type.isExposable()) {
+    RootedId indexId(cx);
+    return IndexToId(cx, *index, &indexId) && loadValue(cx, gcObj, indexId, vp);
+  }
 
-  // Handle special properties: toString and valueOf for primitive conversion
-  if (id.isString()) {
-    JSLinearString* str = id.toLinearString();
-    if (str) {
-      JS::UniqueChars chars = JS_EncodeStringToUTF8(cx, JS::RootedString(cx, str));
-      if (chars) {
-        // Intercept toString to return a string representation
-        if (strcmp(chars.get(), "toString") == 0) {
-          JSFunction* toStringFunc = JS_NewFunction(cx, [](JSContext* cx, unsigned argc, JS::Value* vp) -> bool {
-            JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
-            // Return a string like "[WasmGcStruct]" or include first field value
-            JSString* result = JS_NewStringCopyZ(cx, "[WasmGcStruct]");
-            if (!result) return false;
-            args.rval().setString(result);
-            return true;
-          }, 0, 0, "toString");
-          if (!toStringFunc) return false;
-          vp.setObject(*JS_GetFunctionObject(toStringFunc));
-          return true;
-        }
-
-        // Intercept valueOf to return first field value for primitive conversion
-        if (strcmp(chars.get(), "valueOf") == 0) {
-          // Return undefined to fall back to toString
-          vp.setUndefined();
-          return true;
-        }
-      }
+  // Without a toString method these objects can't be converted to primitives.
+  if (!index && id.isAtom(cx->names().toString)) {
+    JSFunction* toString =
+        JS_NewFunction(cx, WasmGcObjectToString, 0, 0, "toString");
+    if (!toString) {
+      return false;
     }
-  }
-
-  PropOffset offset;
-  StorageType type;
-
-  // Try to look up the property as a struct field or array index
-  if (!lookUpProperty(cx, gcObj, id, &offset, &type)) {
-    // Property not found or error - return undefined
-    vp.setUndefined();
+    vp.setObject(*JS_GetFunctionObject(toString));
     return true;
-  }
-
-  // Check if the type is exposable to JavaScript
-  if (!type.isExposable()) {
-    vp.setUndefined();
-    return true;
-  }
-
-  // Read the field value based on object type
-  if (gcObj->is<WasmStructObject>()) {
-    WasmStructObject& structObj = gcObj->as<WasmStructObject>();
-    MOZ_RELEASE_ASSERT(structObj.kind() == TypeDefKind::Struct);
-    MOZ_RELEASE_ASSERT(offset.get() + type.size() <=
-                       structObj.typeDef().structType().size_);
-    return ToJSValue(cx, structObj.fieldOffsetToAddress(type, offset.get()),
-                     type, vp);
-  }
-
-  if (gcObj->is<WasmArrayObject>()) {
-    const WasmArrayObject& arrayObj = gcObj->as<WasmArrayObject>();
-    return ToJSValue(cx, arrayObj.data_ + offset.get(), type, vp);
   }
 
   vp.setUndefined();
@@ -185,83 +157,32 @@ bool WasmGcObject::obj_getProperty(JSContext* cx, HandleObject obj,
 bool WasmGcObject::obj_setProperty(JSContext* cx, HandleObject obj, HandleId id,
                                    HandleValue v, HandleValue receiver,
                                    ObjectOpResult& result) {
-  // Enable direct property write access to WASM GC struct fields from JavaScript
   Rooted<WasmGcObject*> gcObj(cx, &obj->as<WasmGcObject>());
-  PropOffset offset;
-  StorageType type;
-
-  // Try to look up the property as a struct field or array index
-  if (!lookUpProperty(cx, gcObj, id, &offset, &type)) {
-    // Property not found - report error
+  mozilla::Maybe<uint32_t> index = PropertyIndex(*gcObj, id);
+  if (!index || !PropertyType(*gcObj, *index).isMutable) {
     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
                               JSMSG_WASM_MODIFIED_GC_OBJECT);
     return false;
   }
 
-  // Check if the type is exposable and mutable
+  StorageType type = PropertyType(*gcObj, *index).type;
   if (!type.isExposable()) {
-    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
-                              JSMSG_WASM_BAD_VAL_TYPE);
+    JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
+                             JSMSG_WASM_BAD_VAL_TYPE);
     return false;
   }
 
-  // Only handle structs for now (arrays need bounds checking)
-  if (!gcObj->is<WasmStructObject>()) {
-    JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
-                              JSMSG_WASM_MODIFIED_GC_OBJECT);
+  // The conversion may run arbitrary JS and GC, so only find the location to
+  // store to afterwards.
+  RootedVal val(cx);
+  if (!Val::fromJSValue(cx, type.widenToValType(), v, &val)) {
     return false;
   }
-
-  WasmStructObject& structObj = gcObj->as<WasmStructObject>();
-  uint8_t* fieldAddr = structObj.fieldOffsetToAddress(type, offset.get());
-
-  // Convert JavaScript value to appropriate type and write to field
-  switch (type.kind()) {
-    case StorageType::I8:
-    case StorageType::I16:
-    case StorageType::I32: {
-      int32_t i32val;
-      if (!JS::ToInt32(cx, v, &i32val)) {
-        return false;
-      }
-      if (type.kind() == StorageType::I8) {
-        *((uint8_t*)fieldAddr) = i32val;
-      } else if (type.kind() == StorageType::I16) {
-        *((uint16_t*)fieldAddr) = i32val;
-      } else {
-        *((uint32_t*)fieldAddr) = i32val;
-      }
-      break;
-    }
-    case StorageType::I64: {
-      // I64 requires special handling (BigInt) - for now reject it
-      JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
-                                JSMSG_WASM_BAD_VAL_TYPE);
-      return false;
-    }
-    case StorageType::F32: {
-      double dval;
-      if (!JS::ToNumber(cx, v, &dval)) {
-        return false;
-      }
-      *((float*)fieldAddr) = static_cast<float>(dval);
-      break;
-    }
-    case StorageType::F64: {
-      double dval;
-      if (!JS::ToNumber(cx, v, &dval)) {
-        return false;
-      }
-      *((double*)fieldAddr) = dval;
-      break;
-    }
-    default:
-      // V128, Ref types not yet supported
-      JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
-                                JSMSG_WASM_BAD_VAL_TYPE);
-      return false;
+  if (gcObj->is<WasmStructObject>()) {
+    gcObj->as<WasmStructObject>().storeVal(val, *index);
+  } else {
+    gcObj->as<WasmArrayObject>().storeVal(val, *index);
   }
-
   return result.succeed();
 }
 
@@ -286,97 +207,8 @@ bool WasmGcObject::lookUpProperty(JSContext* cx, Handle<WasmGcObject*> obj,
     case wasm::TypeDefKind::Struct: {
       const auto& structType = obj->typeDef().structType();
       uint32_t index;
-
-      // Try multiple approaches to convert jsid to index:
-      // 1. IdIsIndex - for numeric indices
-      // 2. Convert to string and parse - for string property names like "0"
-      // 3. Try JS::ToUint32 - for general value conversion
-
-
-      if (IdIsIndex(id, &index)) {
-        // Approach 1: Direct numeric index
-      } else if (id.isString()) {
-        // Approach 2: String property - could be numeric ("0", "1") or field name ("val", "x")
-        JSLinearString* str = id.toLinearString();
-        if (!str) {
-          return false;
-        }
-
-        JS::UniqueChars chars = JS_EncodeStringToUTF8(cx, JS::RootedString(cx, str));
-        if (!chars) {
-          return false;
-        }
-
-        // First try to parse as numeric index
-        char* end;
-        long parsed = strtol(chars.get(), &end, 10);
-        if (*end == '\0' && parsed >= 0) {
-          // Successfully parsed as numeric index
-          index = static_cast<uint32_t>(parsed);
-        } else {
-          // Not a numeric index - try to match field name from name section
-
-          // Get the CodeMetadata from TypeDef to access field names
-          const CodeMetadata* codeMeta = obj->typeDef().codeMeta();
-          if (!codeMeta || !codeMeta->nameSection) {
-            return false;
-          }
-
-          // Get the type index for this object's type
-          // We need to find which type index this TypeDef corresponds to
-          uint32_t typeIndex = UINT32_MAX;
-          for (uint32_t i = 0; i < codeMeta->types->length(); i++) {
-            if (&(*codeMeta->types)[i] == &obj->typeDef()) {
-              typeIndex = i;
-              break;
-            }
-          }
-
-          if (typeIndex == UINT32_MAX) {
-            return false;
-          }
-
-
-          // Look up field names for this type
-          const TypeFieldNamesMap& fieldNamesMap = codeMeta->nameSection->fieldNames;
-          auto typeFieldNamesPtr = fieldNamesMap.lookup(typeIndex);
-          if (!typeFieldNamesPtr) {
-            return false;
-          }
-
-          const FieldNameMap& fieldNames = typeFieldNamesPtr->value();
-
-          // Search for matching field name
-          bool found = false;
-          for (auto iter = fieldNames.iter(); !iter.done(); iter.next()) {
-            uint32_t fieldIdx = iter.get().key();
-            const Name& fieldName = iter.get().value();
-
-            // Get the actual field name string from the name payload
-            const uint8_t* nameBytes = codeMeta->nameSectionPayload->begin() + fieldName.offsetInNamePayload;
-
-            // Compare field name with the property name
-            if (fieldName.length == strlen(chars.get()) &&
-                memcmp(nameBytes, chars.get(), fieldName.length) == 0) {
-              index = fieldIdx;
-              found = true;
-              break;
-            }
-          }
-
-          if (!found) {
-            return false;
-          }
-        }
-      } else {
-        // Approach 3: Try converting the id to a value and then to uint32
-        JS::RootedValue idVal(cx);
-        if (!JS_IdToValue(cx, id, &idVal)) {
-          return false;
-        }
-        if (!JS::ToUint32(cx, idVal, &index)) {
-          return false;
-        }
+      if (!IdIsIndex(id, &index)) {
+        return false;
       }
       MOZ_ASSERT(structType.fields_.length() ==
                  structType.fieldAccessPaths_.length());
@@ -393,37 +225,9 @@ bool WasmGcObject::lookUpProperty(JSContext* cx, Handle<WasmGcObject*> obj,
       const auto& arrayType = obj->typeDef().arrayType();
 
       uint32_t index;
-
-      // Same three approaches for arrays
-      if (IdIsIndex(id, &index)) {
-        // Approach 1: Direct numeric index
-      } else if (id.isString()) {
-        // Approach 2: String property
-        JSLinearString* str = id.toLinearString();
-        if (!str) {
-          return false;
-        }
-        JS::UniqueChars chars = JS_EncodeStringToUTF8(cx, JS::RootedString(cx, str));
-        if (!chars) {
-          return false;
-        }
-        char* end;
-        long parsed = strtol(chars.get(), &end, 10);
-        if (*end != '\0' || parsed < 0) {
-          return false;
-        }
-        index = static_cast<uint32_t>(parsed);
-      } else {
-        // Approach 3: Value conversion
-        JS::RootedValue idVal(cx);
-        if (!JS_IdToValue(cx, id, &idVal)) {
-          return false;
-        }
-        if (!JS::ToUint32(cx, idVal, &index)) {
-          return false;
-        }
+      if (!IdIsIndex(id, &index)) {
+        return false;
       }
-
       uint32_t numElements = obj->as<WasmArrayObject>().numElements_;
       if (index >= numElements) {
         JS_ReportErrorNumberUTF8(cx, GetErrorMessage, nullptr,
@@ -498,43 +302,16 @@ bool WasmGcObject::isRuntimeSubtypeOf(
 bool WasmGcObject::obj_newEnumerate(JSContext* cx, HandleObject obj,
                                     MutableHandleIdVector properties,
                                     bool enumerableOnly) {
-  fflush(stderr);
-
-  // Enumerate struct fields as numeric indices
-  Rooted<WasmGcObject*> gcObj(cx, &obj->as<WasmGcObject>());
-
-  if (gcObj->is<WasmStructObject>()) {
-    const WasmStructObject& structObj = gcObj->as<WasmStructObject>();
-    const wasm::StructType& structType = structObj.typeDef().structType();
-    uint32_t numFields = structType.fields_.length();
-
-    fflush(stderr);
-
-    // Add each field index as a property
-    for (uint32_t i = 0; i < numFields; i++) {
-      if (!properties.append(PropertyKey::Int(i))) {
-        return false;
-      }
-      fflush(stderr);
+  const WasmGcObject& gcObj = obj->as<WasmGcObject>();
+  uint32_t length = gcObj.is<WasmStructObject>()
+                        ? gcObj.typeDef().structType().fields_.length()
+                        : gcObj.as<WasmArrayObject>().numElements_;
+  RootedId id(cx);
+  for (uint32_t i = 0; i < length; i++) {
+    if (!IndexToId(cx, i, &id) || !properties.append(id)) {
+      return false;
     }
-    return true;
   }
-
-  if (gcObj->is<WasmArrayObject>()) {
-    const WasmArrayObject& arrayObj = gcObj->as<WasmArrayObject>();
-    uint32_t numElements = arrayObj.numElements_;
-
-    fflush(stderr);
-
-    // Add each element index as a property
-    for (uint32_t i = 0; i < numElements; i++) {
-      if (!properties.append(PropertyKey::Int(i))) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   return true;
 }
 

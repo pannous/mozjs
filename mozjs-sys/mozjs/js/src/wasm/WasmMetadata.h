@@ -87,6 +87,11 @@ struct CodeMetadata : public ShareableBase<CodeMetadata> {
   // segments.
   mozilla::Maybe<uint32_t> dataCount;
 
+  // The number of data segments that constant expressions require. They are
+  // decoded before both the datacount and data sections, so this can only be
+  // validated once the data section is reached. Only used while decoding.
+  uint32_t constExprDataSegments = 0;
+
   // A sorted vector of the index of every function that is exported from this
   // module. An index into this vector is a 'exported function index' and can
   // be used to lookup exported functions on an instance.
@@ -102,9 +107,6 @@ struct CodeMetadata : public ShareableBase<CodeMetadata> {
 
   // Name section information
   mozilla::Maybe<NameSection> nameSection;
-
-  // Name section payload bytes for field name lookups at runtime
-  mutable SharedBytes nameSectionPayload;
 
   // Bytecode ranges for custom sections.
   CustomSectionRangeVector customSectionRanges;

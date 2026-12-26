@@ -18,9 +18,12 @@
 #define wasm_type_def_h
 
 #include "mozilla/Assertions.h"
+#include "mozilla/Atomics.h"
 #include "mozilla/HashTable.h"
+#include "mozilla/Maybe.h"
 
 #include "js/RefCounted.h"
+#include "js/UniquePtr.h"
 
 #include "wasm/WasmCodegenConstants.h"
 #include "wasm/WasmCompileArgs.h"
@@ -29,6 +32,8 @@
 #include "wasm/WasmStructLayout.h"
 #include "wasm/WasmUtility.h"
 #include "wasm/WasmValType.h"
+
+class JSLinearString;
 
 namespace js {
 namespace wasm {
@@ -645,6 +650,19 @@ enum class TypeDefKind : uint8_t {
 #endif
 };
 
+// The field names that one module's name section gives to a struct type. This
+// owns its strings, as the type may outlive the module that named its fields.
+struct FieldNames {
+  struct Entry {
+    uint32_t fieldIndex;
+    Vector<char16_t, 0, SystemAllocPolicy> name;
+  };
+  Vector<Entry, 0, SystemAllocPolicy> entries;
+  const FieldNames* next = nullptr;
+
+  bool sameNamesAs(const FieldNames& other) const;
+};
+
 class TypeDef {
   uint32_t offsetToRecGroup_;
 
@@ -657,10 +675,11 @@ class TypeDef {
   bool isFinal_;
   TypeDefKind kind_;
 
-  // Pointer to CodeMetadata for accessing name section field names
-  // This is set when the module is instantiated and provides access to
-  // field names from the WASM name section
-  const CodeMetadata* codeMeta_;
+  // An append-only list of the names given to this struct's fields, most recent
+  // first. Types are canonicalized across modules (and so across threads), and
+  // names are not part of a type's identity, so several modules may each add
+  // their own names to the same type.
+  mutable mozilla::Atomic<const FieldNames*> fieldNames_;
 
   union {
     FuncType funcType_;
@@ -687,11 +706,12 @@ class TypeDef {
         subTypingDepth_(0),
         isFinal_(true),
         kind_(TypeDefKind::None),
-        codeMeta_(nullptr) {
+        fieldNames_(nullptr) {
     setRecGroup(recGroup);
   }
 
   ~TypeDef() {
+    releaseFieldNames();
     switch (kind_) {
       case TypeDefKind::Func:
         funcType_.~FuncType();
@@ -742,16 +762,14 @@ class TypeDef {
   }
 #endif
 
+  void addFieldNames(UniquePtr<FieldNames> names) const;
+  mozilla::Maybe<uint32_t> fieldIndexByName(const JSLinearString* name) const;
+  void releaseFieldNames();
+
   const SuperTypeVector* superTypeVector() const { return superTypeVector_; }
 
   void setSuperTypeVector(const SuperTypeVector* superTypeVector) {
     superTypeVector_ = superTypeVector;
-  }
-
-  const CodeMetadata* codeMeta() const { return codeMeta_; }
-
-  void setCodeMeta(const CodeMetadata* codeMeta) {
-    codeMeta_ = codeMeta;
   }
 
   static size_t offsetOfKind() { return offsetof(TypeDef, kind_); }

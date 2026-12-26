@@ -104,8 +104,7 @@ inline bool HasProperty(JSContext* cx, JS::Handle<JSObject*> obj,
 inline bool GetProperty(JSContext* cx, JS::Handle<JSObject*> obj,
                         JS::Handle<JS::Value> receiver, JS::Handle<jsid> id,
                         JS::MutableHandle<JS::Value> vp) {
-  GetPropertyOp op = obj->getOpsGetProperty();
-  if (op) {
+  if (GetPropertyOp op = obj->getOpsGetProperty()) {
     return op(cx, obj, receiver, id, vp);
   }
 

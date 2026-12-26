@@ -4521,6 +4521,9 @@ static bool DecodeDataSection(Decoder& d, CodeMetadata* codeMeta,
     if (codeMeta->dataCount.isSome() && *codeMeta->dataCount > 0) {
       return d.fail("number of data segments does not match declared count");
     }
+    if (codeMeta->constExprDataSegments > 0) {
+      return d.fail("segment index is out of range");
+    }
     return true;
   }
 
@@ -4535,6 +4538,10 @@ static bool DecodeDataSection(Decoder& d, CodeMetadata* codeMeta,
 
   if (codeMeta->dataCount.isSome() && numSegments != *codeMeta->dataCount) {
     return d.fail("number of data segments does not match declared count");
+  }
+
+  if (codeMeta->constExprDataSegments > numSegments) {
+    return d.fail("segment index is out of range");
   }
 
   for (uint32_t i = 0; i < numSegments; i++) {
@@ -4706,10 +4713,9 @@ static bool DecodeFunctionNameSubsection(Decoder& d,
   return true;
 }
 
-static bool DecodeFieldNameSubsection(Decoder& d,
-                                      const CustomSectionRange& nameSection,
-                                      CodeMetadata* codeMeta,
-                                      ModuleMetadata* moduleMeta) {
+// The field name subsection is an indirect name map:
+//   vec(typeIndex:u32, vec(fieldIndex:u32, length:u32, utf8 bytes))
+static bool DecodeFieldNameSubsection(Decoder& d, CodeMetadata* codeMeta) {
   Maybe<uint32_t> endOffset;
   if (!d.startNameSubsection(NameType::Field, &endOffset)) {
     return false;
@@ -4718,81 +4724,54 @@ static bool DecodeFieldNameSubsection(Decoder& d,
     return true;
   }
 
-  // Field name subsection format:
-  // vec(indirect_name_assoc) where each entry is:
-  //   typeidx: u32
-  //   vec(name_assoc) where each entry is:
-  //     fieldidx: u32
-  //     name: (length: u32, bytes: length bytes)
-
-  uint32_t typeCount = 0;
-  if (!d.readVarU32(&typeCount)) {
-    return d.fail("failed to read type count in field name subsection");
+  uint32_t numTypes;
+  if (!d.readVarU32(&numTypes)) {
+    return d.fail("failed to read type count in field names");
   }
 
-  TypeFieldNamesMap fieldNames;
-
-  for (uint32_t i = 0; i < typeCount; ++i) {
-    uint32_t typeIndex = 0;
-    if (!d.readVarU32(&typeIndex)) {
-      return d.fail("unable to read type index in field names");
-    }
-
-    // Type index must be valid
-    if (typeIndex >= codeMeta->types->length()) {
+  for (uint32_t i = 0; i < numTypes; i++) {
+    uint32_t typeIndex;
+    if (!d.readVarU32(&typeIndex) || typeIndex >= codeMeta->types->length() ||
+        !codeMeta->types->type(typeIndex).isStructType()) {
       return d.fail("invalid type index in field names");
     }
+    const TypeDef& typeDef = codeMeta->types->type(typeIndex);
+    size_t numFields = typeDef.structType().fields_.length();
 
-    uint32_t fieldCount = 0;
-    if (!d.readVarU32(&fieldCount)) {
-      return d.fail("failed to read field count for type");
+    uint32_t numNames;
+    if (!d.readVarU32(&numNames) || numNames > numFields) {
+      return d.fail("invalid field count in field names");
     }
 
-    FieldNameMap typeFieldNames;
-
-    for (uint32_t j = 0; j < fieldCount; ++j) {
-      uint32_t fieldIndex = 0;
-      if (!d.readVarU32(&fieldIndex)) {
-        return d.fail("unable to read field index");
-      }
-
-      Name fieldName;
-      if (!d.readVarU32(&fieldName.length) ||
-          fieldName.length > JS::MaxStringLength) {
-        return d.fail("unable to read field name length");
-      }
-
-      if (!fieldName.length) {
-        continue;
-      }
-
-      MOZ_ASSERT(d.currentOffset() >= nameSection.payload.start);
-      fieldName.offsetInNamePayload =
-          d.currentOffset() - nameSection.payload.start;
-
-      if (!d.readBytes(fieldName.length)) {
-        return d.fail("unable to read field name bytes");
-      }
-
-      // Store field name in the map
-      if (!typeFieldNames.put(fieldIndex, fieldName)) {
-        return false;
-      }
-    }
-
-    // Store this type's field names in the overall map
-    if (!fieldNames.put(typeIndex, std::move(typeFieldNames))) {
+    UniquePtr<FieldNames> names = MakeUnique<FieldNames>();
+    if (!names || !names->entries.reserve(numNames)) {
       return false;
     }
+
+    for (uint32_t j = 0; j < numNames; j++) {
+      FieldNames::Entry entry;
+      uint32_t length;
+      const uint8_t* bytes;
+      if (!d.readVarU32(&entry.fieldIndex) || entry.fieldIndex >= numFields ||
+          !d.readVarU32(&length) || length > JS::MaxStringLength ||
+          !d.readBytes(length, &bytes)) {
+        return d.fail("invalid field name");
+      }
+      // UTF-16 never needs more code units than UTF-8 needs bytes, but the
+      // conversion requires space for one more.
+      if (!entry.name.resize(size_t(length) + 1)) {
+        return false;
+      }
+      entry.name.shrinkTo(ConvertUtf8toUtf16(
+          AsChars(Span(bytes, length)),
+          Span(entry.name.begin(), entry.name.length())));
+      names->entries.infallibleAppend(std::move(entry));
+    }
+
+    typeDef.addFieldNames(std::move(names));
   }
 
-  if (!d.finishNameSubsection(*endOffset)) {
-    return false;
-  }
-
-  // Only save field names if the entire subsection decoded correctly
-  codeMeta->nameSection->fieldNames = std::move(fieldNames);
-  return true;
+  return d.finishNameSubsection(*endOffset);
 }
 
 static bool DecodeNameSection(Decoder& d, CodeMetadata* codeMeta,
@@ -4805,9 +4784,10 @@ static bool DecodeNameSection(Decoder& d, CodeMetadata* codeMeta,
     return true;
   }
 
-  NameSection nameSec;
-  nameSec.customSectionIndex = uint32_t(codeMeta->customSectionRanges.length() - 1);
-  codeMeta->nameSection.emplace(std::move(nameSec));
+  codeMeta->nameSection.emplace((NameSection){
+      .customSectionIndex =
+          uint32_t(codeMeta->customSectionRanges.length() - 1),
+  });
   const CustomSectionRange& nameSection = codeMeta->customSectionRanges.back();
 
   // Once started, custom sections do not report validation errors.
@@ -4820,12 +4800,12 @@ static bool DecodeNameSection(Decoder& d, CodeMetadata* codeMeta,
     goto finish;
   }
 
-  if (!DecodeFieldNameSubsection(d, nameSection, codeMeta, moduleMeta)) {
-    goto finish;
-  }
-
   while (d.currentOffset() < range->end) {
-    if (!d.skipNameSubsection()) {
+    size_t start = d.currentOffset();
+    if (!DecodeFieldNameSubsection(d, codeMeta)) {
+      goto finish;
+    }
+    if (d.currentOffset() == start && !d.skipNameSubsection()) {
       goto finish;
     }
   }
@@ -4845,12 +4825,6 @@ bool wasm::DecodeModuleTail(Decoder& d, CodeMetadata* codeMeta,
 
   if (!DecodeNameSection(d, codeMeta, moduleMeta)) {
     return false;
-  }
-
-  // After decoding the name section, set the CodeMetadata pointer on all
-  // TypeDefs so they can access field names from the name section
-  for (uint32_t i = 0; i < codeMeta->types->length(); i++) {
-    const_cast<TypeDef&>((*codeMeta->types)[i]).setCodeMeta(codeMeta);
   }
 
   while (!d.done()) {

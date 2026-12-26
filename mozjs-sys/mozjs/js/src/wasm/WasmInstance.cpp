@@ -2751,6 +2751,18 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
   Rooted<WasmInstanceObject*> instanceObj(cx, object());
   MOZ_ASSERT(instanceObj->isTenured());
 
+  // Take references to the passive data segments. This must precede the globals, whose
+  // initializers may create arrays from them.
+  if (!passiveDataSegments_.resize(dataSegments.length())) {
+    ReportOutOfMemory(cx);
+    return false;
+  }
+  for (size_t i = 0; i < dataSegments.length(); i++) {
+    if (!dataSegments[i]->active()) {
+      passiveDataSegments_[i] = dataSegments[i];
+    }
+  }
+
   // Initialize globals in the instance data.
   //
   // This must be performed after we have initialized runtime types as a global
@@ -2916,17 +2928,6 @@ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
   for (const SharedTable& table : tables_) {
     if (table->movingGrowable() && !table->addMovingGrowObserver(cx, object_)) {
       return false;
-    }
-  }
-
-  // Take references to the passive data segments
-  if (!passiveDataSegments_.resize(dataSegments.length())) {
-    ReportOutOfMemory(cx);
-    return false;
-  }
-  for (size_t i = 0; i < dataSegments.length(); i++) {
-    if (!dataSegments[i]->active()) {
-      passiveDataSegments_[i] = dataSegments[i];
     }
   }
 
@@ -4226,13 +4227,21 @@ WasmArrayObject* Instance::constantArrayNewDefault(JSContext* cx,
                                             gc::Heap::Tenured, numElements);
 }
 
-const DataSegment* Instance::getPassiveDataSegment(uint32_t index) const {
-  MOZ_ASSERT(index < passiveDataSegments_.length());
-  return passiveDataSegments_[index];
-}
-
-size_t Instance::passiveDataSegmentCount() const {
-  return passiveDataSegments_.length();
+WasmArrayObject* Instance::constantArrayNewData(JSContext* cx,
+                                                uint32_t typeIndex,
+                                                uint32_t segIndex,
+                                                uint32_t segByteOffset,
+                                                uint32_t numElements) {
+  MOZ_RELEASE_ASSERT(segIndex < passiveDataSegments_.length(),
+                     "ensured by validation");
+  Rooted<WasmArrayObject*> arrayObj(
+      cx, constantArrayNewDefault(cx, typeIndex, numElements));
+  if (!arrayObj ||
+      !ArrayCopyFromData(cx, arrayObj, 0, passiveDataSegments_[segIndex],
+                         segByteOffset, numElements)) {
+    return nullptr;
+  }
+  return arrayObj;
 }
 
 JSAtom* Instance::getFuncDisplayAtom(JSContext* cx, uint32_t funcIndex) const {

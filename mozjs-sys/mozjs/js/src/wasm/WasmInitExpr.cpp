@@ -16,8 +16,9 @@
 
 #include "wasm/WasmInitExpr.h"
 
-#include "mozilla/CheckedInt.h"
 #include "mozilla/Maybe.h"
+
+#include <algorithm>
 
 #include "js/Value.h"
 
@@ -28,7 +29,6 @@
 #include "wasm/WasmUtility.h"
 #include "wasm/WasmValidate.h"
 
-#include "wasm/WasmGcObject-inl.h"
 #include "wasm/WasmInstance-inl.h"
 
 using namespace js;
@@ -203,44 +203,15 @@ class MOZ_STACK_CLASS InitExprInterpreter {
                    AnyRef::fromJSObject(*arrayObj));
   }
 
-  bool evalArrayNewData(JSContext* cx, uint32_t typeIndex,
-                        uint32_t dataIndex) {
+  bool evalArrayNewData(JSContext* cx, uint32_t typeIndex, uint32_t segIndex) {
     uint32_t numElements = popI32();
     uint32_t segByteOffset = popI32();
 
-    // Get the data segment using the public accessor
-    MOZ_RELEASE_ASSERT(dataIndex < instance().passiveDataSegmentCount(),
-                       "ensured by validation");
-    const DataSegment* seg = instance().getPassiveDataSegment(dataIndex);
-
-    // Check if segment is valid
-    if (!seg && (numElements != 0 || segByteOffset != 0)) {
-      return false; // Out of bounds
-    }
-
-    // Create the array
     Rooted<WasmArrayObject*> arrayObj(
-        cx, instance().constantArrayNewDefault(cx, typeIndex, numElements));
+        cx, instance().constantArrayNewData(cx, typeIndex, segIndex,
+                                            segByteOffset, numElements));
     if (!arrayObj) {
       return false;
-    }
-
-    // Copy data from segment if non-empty
-    if (seg && numElements > 0) {
-      uint32_t elemSize = arrayObj->typeDef().arrayType().elementType().size();
-
-      // Check bounds for the copy operation
-      mozilla::CheckedUint32 numBytesReqd = mozilla::CheckedUint32(numElements) * mozilla::CheckedUint32(elemSize);
-      mozilla::CheckedUint32 lastByteOffset = mozilla::CheckedUint32(segByteOffset) + numBytesReqd;
-      mozilla::CheckedUint32 numBytesAvailable(seg->bytes.length());
-
-      if (!numBytesReqd.isValid() || !lastByteOffset.isValid() ||
-          !numBytesAvailable.isValid() || lastByteOffset.value() > numBytesAvailable.value()) {
-        return false; // Out of bounds
-      }
-
-      // Copy the data
-      memcpy(arrayObj->data_, seg->bytes.begin() + segByteOffset, numBytesReqd.value());
     }
 
     const TypeDef& typeDef = instance().codeMeta().types->type(typeIndex);
@@ -440,14 +411,11 @@ bool InitExprInterpreter::evaluate(JSContext* cx, Decoder& d) {
             CHECK(evalArrayNewDefault(cx, typeIndex));
           }
           case uint32_t(GcOp::ArrayNewData): {
-            uint32_t typeIndex, dataIndex;
-            if (!d.readTypeIndex(&typeIndex)) {
+            uint32_t typeIndex, segIndex;
+            if (!d.readTypeIndex(&typeIndex) || !d.readVarU32(&segIndex)) {
               return false;
             }
-            if (!d.readVarU32(&dataIndex)) {
-              return false;
-            }
-            CHECK(evalArrayNewData(cx, typeIndex, dataIndex));
+            CHECK(evalArrayNewData(cx, typeIndex, segIndex));
           }
           case uint32_t(GcOp::RefI31): {
             CHECK(evalI31New(cx));
@@ -646,10 +614,16 @@ bool wasm::DecodeConstantExpression(Decoder& d, CodeMetadata* codeMeta,
             break;
           }
           case uint32_t(GcOp::ArrayNewData): {
-            uint32_t typeIndex, dataIndex;
-            if (!iter.readArrayNewData(&typeIndex, &dataIndex, &nothing, &nothing)) {
+            uint32_t typeIndex, segIndex;
+            if (!iter.readArrayNewData(&typeIndex, &segIndex, &nothing,
+                                       &nothing)) {
               return false;
             }
+            if (segIndex >= MaxDataSegments) {
+              return d.fail("segment index is out of range");
+            }
+            codeMeta->constExprDataSegments =
+                std::max(codeMeta->constExprDataSegments, segIndex + 1);
             break;
           }
           case uint32_t(GcOp::RefI31): {

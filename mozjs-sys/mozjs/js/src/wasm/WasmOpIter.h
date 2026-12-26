@@ -3779,11 +3779,16 @@ inline bool OpIter<Policy>::readArrayNewData(uint32_t* typeIndex,
   if (!elemType.isNumber() && !elemType.isPacked() && !elemType.isVector()) {
     return fail("element type must be i8/i16/i32/i64/f32/f64/v128");
   }
-  if (codeMeta_.dataCount.isNothing()) {
-    return fail("datacount section missing");
-  }
-  if (*segIndex >= *codeMeta_.dataCount) {
-    return fail("segment index is out of range");
+  // Constant expressions precede the datacount section. Their segment indices
+  // are validated with the data section, see
+  // CodeMetadata::constExprDataSegments.
+  if (kind_ == OpIter::Func) {
+    if (codeMeta_.dataCount.isNothing()) {
+      return fail("datacount section missing");
+    }
+    if (*segIndex >= *codeMeta_.dataCount) {
+      return fail("segment index is out of range");
+    }
   }
 
   if (!popWithType(ValType::I32, numElements)) {

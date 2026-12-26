@@ -22,6 +22,7 @@
 #include "js/Printf.h"
 #include "js/Value.h"
 #include "threading/ExclusiveData.h"
+#include "util/Text.h"
 #include "vm/Runtime.h"
 #include "vm/StringType.h"
 #include "wasm/WasmCodegenConstants.h"
@@ -265,6 +266,65 @@ size_t FuncType::sizeOfExcludingThis(MallocSizeOf mallocSizeOf) const {
 
 //=========================================================================
 // StructType
+
+bool FieldNames::sameNamesAs(const FieldNames& other) const {
+  if (entries.length() != other.entries.length()) {
+    return false;
+  }
+  for (size_t i = 0; i < entries.length(); i++) {
+    const Entry& a = entries[i];
+    const Entry& b = other.entries[i];
+    if (a.fieldIndex != b.fieldIndex || a.name.length() != b.name.length() ||
+        !EqualChars(a.name.begin(), b.name.begin(), a.name.length())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void TypeDef::addFieldNames(UniquePtr<FieldNames> names) const {
+  MOZ_ASSERT(isStructType());
+  while (true) {
+    const FieldNames* head = fieldNames_;
+    for (const FieldNames* known = head; known; known = known->next) {
+      if (known->sameNamesAs(*names)) {
+        return;
+      }
+    }
+    names->next = head;
+    if (fieldNames_.compareExchange(head, names.get())) {
+      (void)names.release();
+      return;
+    }
+  }
+}
+
+mozilla::Maybe<uint32_t> TypeDef::fieldIndexByName(
+    const JSLinearString* name) const {
+  JS::AutoCheckCannotGC nogc;
+  size_t length = name->length();
+  for (const FieldNames* names = fieldNames_; names; names = names->next) {
+    for (const FieldNames::Entry& entry : names->entries) {
+      const char16_t* chars = entry.name.begin();
+      if (entry.name.length() == length &&
+          (name->hasLatin1Chars()
+               ? EqualChars(name->latin1Chars(nogc), chars, length)
+               : EqualChars(name->twoByteChars(nogc), chars, length))) {
+        return mozilla::Some(entry.fieldIndex);
+      }
+    }
+  }
+  return mozilla::Nothing();
+}
+
+void TypeDef::releaseFieldNames() {
+  const FieldNames* names = fieldNames_.exchange(nullptr);
+  while (names) {
+    const FieldNames* next = names->next;
+    js_delete(const_cast<FieldNames*>(names));
+    names = next;
+  }
+}
 
 bool StructType::init() {
   isDefaultable_ = true;
