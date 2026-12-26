@@ -91,6 +91,17 @@ static FieldType PropertyType(const WasmGcObject& obj, uint32_t index) {
   return FieldType(arrayType.elementType(), arrayType.isMutable());
 }
 
+// Lets JS tell the kinds of GC objects apart. Arrays of i8 are how modules
+// represent UTF-8 strings.
+static const char* ToStringTag(const WasmGcObject& obj) {
+  if (obj.is<WasmStructObject>()) {
+    return "WasmGcStruct";
+  }
+  return obj.typeDef().arrayType().elementType().kind() == StorageType::I8
+             ? "WasmGcString"
+             : "WasmGcArray";
+}
+
 static bool WasmGcObjectToString(JSContext* cx, unsigned argc, Value* vp) {
   CallArgs args = CallArgsFromVp(argc, vp);
   JSString* result = JS_NewStringCopyZ(cx, "[WasmGcStruct]");
@@ -147,6 +158,20 @@ bool WasmGcObject::obj_getProperty(JSContext* cx, HandleObject obj,
       return false;
     }
     vp.setObject(*JS_GetFunctionObject(toString));
+    return true;
+  }
+
+  if (!index && id.isAtom(cx->names().length) && gcObj->is<WasmArrayObject>()) {
+    vp.setNumber(gcObj->as<WasmArrayObject>().numElements_);
+    return true;
+  }
+
+  if (id.isWellKnownSymbol(JS::SymbolCode::toStringTag)) {
+    JSString* tag = JS_NewStringCopyZ(cx, ToStringTag(*gcObj));
+    if (!tag) {
+      return false;
+    }
+    vp.setString(tag);
     return true;
   }
 
@@ -302,13 +327,25 @@ bool WasmGcObject::isRuntimeSubtypeOf(
 bool WasmGcObject::obj_newEnumerate(JSContext* cx, HandleObject obj,
                                     MutableHandleIdVector properties,
                                     bool enumerableOnly) {
-  const WasmGcObject& gcObj = obj->as<WasmGcObject>();
-  uint32_t length = gcObj.is<WasmStructObject>()
-                        ? gcObj.typeDef().structType().fields_.length()
-                        : gcObj.as<WasmArrayObject>().numElements_;
+  Rooted<WasmGcObject*> gcObj(cx, &obj->as<WasmGcObject>());
+  bool isStruct = gcObj->is<WasmStructObject>();
+  uint32_t length = isStruct ? gcObj->typeDef().structType().fields_.length()
+                             : gcObj->as<WasmArrayObject>().numElements_;
   RootedId id(cx);
   for (uint32_t i = 0; i < length; i++) {
-    if (!IndexToId(cx, i, &id) || !properties.append(id)) {
+    const FieldNames::Entry* entry =
+        isStruct ? gcObj->typeDef().fieldName(i) : nullptr;
+    if (entry) {
+      JSAtom* name =
+          AtomizeChars(cx, entry->name.begin(), entry->name.length());
+      if (!name) {
+        return false;
+      }
+      id = AtomToId(name);
+    } else if (!IndexToId(cx, i, &id)) {
+      return false;
+    }
+    if (!properties.append(id)) {
       return false;
     }
   }

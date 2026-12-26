@@ -764,6 +764,8 @@ class TypeDef {
 
   void addFieldNames(UniquePtr<FieldNames> names) const;
   mozilla::Maybe<uint32_t> fieldIndexByName(const JSLinearString* name) const;
+  // The most recently added name of a field, or null.
+  const FieldNames::Entry* fieldName(uint32_t fieldIndex) const;
   void releaseFieldNames();
 
   const SuperTypeVector* superTypeVector() const { return superTypeVector_; }

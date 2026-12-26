@@ -317,6 +317,17 @@ mozilla::Maybe<uint32_t> TypeDef::fieldIndexByName(
   return mozilla::Nothing();
 }
 
+const FieldNames::Entry* TypeDef::fieldName(uint32_t fieldIndex) const {
+  for (const FieldNames* names = fieldNames_; names; names = names->next) {
+    for (const FieldNames::Entry& entry : names->entries) {
+      if (entry.fieldIndex == fieldIndex) {
+        return &entry;
+      }
+    }
+  }
+  return nullptr;
+}
+
 void TypeDef::releaseFieldNames() {
   const FieldNames* names = fieldNames_.exchange(nullptr);
   while (names) {
