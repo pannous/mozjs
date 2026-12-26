@@ -5,7 +5,9 @@ use mozjs_sys::jsapi::JS;
 use mozjs_sys::jsgc::GCMethods;
 use mozjs_sys::jsval::JSVal;
 use mozjs_sys::trace::Traceable;
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::ptr;
 
 /// A vector of items to be rooted with `RootedVec`.
 /// Guaranteed to be empty when not rooted.
@@ -38,6 +40,9 @@ unsafe impl<T: Traceable> Traceable for RootableVec<T> {
 )]
 pub struct RootedVec<'a, T: Traceable + 'static> {
     root: &'a mut RootableVec<T>,
+    // The root is registered in a thread-local RootedTraceableSet, so the guard must stay
+    // on the thread that registered it.
+    _not_send: PhantomData<*mut ()>,
 }
 
 impl From<&RootedVec<'_, JSVal>> for JS::HandleValueArray {
@@ -49,12 +54,37 @@ impl From<&RootedVec<'_, JSVal>> for JS::HandleValueArray {
     }
 }
 
+impl From<&super::RootedGuard<'_, Vec<JSVal>>> for JS::HandleValueArray {
+    fn from(vec: &super::RootedGuard<'_, Vec<JSVal>>) -> JS::HandleValueArray {
+        JS::HandleValueArray {
+            length_: vec.len(),
+            elements_: vec.deref().as_ptr(),
+        }
+    }
+}
+
+/// Removes a `RootedTraceableSet` entry when dropped. Used while user code
+/// (the iterator in `from_iter`) runs after the root has been registered but
+/// before a `RootedVec` guard exists to own the removal.
+struct RootedTraceableRegistration(*const dyn Traceable);
+
+impl Drop for RootedTraceableRegistration {
+    fn drop(&mut self) {
+        unsafe {
+            RootedTraceableSet::remove(self.0);
+        }
+    }
+}
+
 impl<'a, T: Traceable + 'static> RootedVec<'a, T> {
     pub fn new(root: &'a mut RootableVec<T>) -> RootedVec<'a, T> {
         unsafe {
             RootedTraceableSet::add(root);
         }
-        RootedVec { root }
+        RootedVec {
+            root,
+            _not_send: PhantomData,
+        }
     }
 
     pub fn from_iter<I>(root: &'a mut RootableVec<T>, iter: I) -> Self
@@ -64,8 +94,14 @@ impl<'a, T: Traceable + 'static> RootedVec<'a, T> {
         unsafe {
             RootedTraceableSet::add(root);
         }
+        let registration =
+            RootedTraceableRegistration(root as *const RootableVec<T> as *const dyn Traceable);
         root.v.extend(iter);
-        RootedVec { root }
+        std::mem::forget(registration);
+        RootedVec {
+            root,
+            _not_send: PhantomData,
+        }
     }
 }
 
@@ -91,6 +127,10 @@ impl<'a, T: Traceable> DerefMut for RootedVec<'a, T> {
     }
 }
 
+#[cfg_attr(
+    feature = "crown",
+    crown::unrooted_must_root_lint::allow_unrooted_interior
+)]
 /// Roots any JSTraceable thing
 ///
 /// If you have GC things like *mut JSObject or JSVal, use rooted!.
@@ -118,6 +158,21 @@ impl<T: Traceable + 'static> RootedTraceableBox<T> {
     pub unsafe fn ptr(&self) -> *mut T {
         self.ptr
     }
+
+    /// Destroys this root and returns the boxed value.
+    /// This value is no longer rooted, but is still safe to stored
+    /// in some other rooted or traceable location.
+    pub fn into_box(mut self) -> Box<T> {
+        self.cleanup()
+    }
+
+    fn cleanup(&mut self) -> Box<T> {
+        unsafe {
+            let ptr = std::mem::replace(&mut self.ptr, ptr::null_mut());
+            RootedTraceableSet::remove(ptr);
+            Box::from_raw(ptr)
+        }
+    }
 }
 
 impl<T> RootedTraceableBox<Heap<T>>
@@ -125,7 +180,7 @@ where
     Heap<T>: Traceable + 'static,
     T: GCMethods + Copy,
 {
-    pub fn handle(&self) -> Handle<T> {
+    pub fn handle(&'_ self) -> Handle<'_, T> {
         unsafe { Handle::from_raw((*self.ptr).handle()) }
     }
 }
@@ -151,9 +206,8 @@ impl<T: Traceable> DerefMut for RootedTraceableBox<T> {
 
 impl<T: Traceable + 'static> Drop for RootedTraceableBox<T> {
     fn drop(&mut self) {
-        unsafe {
-            RootedTraceableSet::remove(self.ptr);
-            let _ = Box::from_raw(self.ptr);
+        if !self.ptr.is_null() {
+            self.cleanup();
         }
     }
 }

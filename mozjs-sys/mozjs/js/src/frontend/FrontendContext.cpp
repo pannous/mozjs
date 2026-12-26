@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -34,9 +32,7 @@ void FrontendErrors::clearErrors() {
 
 void FrontendErrors::clearWarnings() { warnings.clear(); }
 
-void FrontendAllocator::reportAllocationOverflow() {
-  fc_->onAllocationOverflow();
-}
+void FrontendAllocator::reportAllocOverflow() { fc_->onAllocationOverflow(); }
 
 void* FrontendAllocator::onOutOfMemory(AllocFunction allocFunc,
                                        arena_id_t arena, size_t nbytes,
@@ -182,6 +178,8 @@ void FrontendContext::addPendingOutOfMemory() { errors_.outOfMemory = true; }
 
 void FrontendContext::setCurrentJSContext(JSContext* cx) {
   MOZ_ASSERT(!nameCollectionPool_);
+  MOZ_ASSERT(scriptDataTableHolder_,
+             "shareScriptData=false option cannot be used for this context");
 
   maybeCx_ = cx;
   nameCollectionPool_ = &cx->frontendCollectionPool();
@@ -208,9 +206,16 @@ bool FrontendContext::convertToRuntimeError(
   }
   if (warning == Warning::Report) {
     for (CompileError& error : warnings()) {
+#ifdef DEBUG
+      bool hadException = cx->isExceptionPending();
+#endif
       if (!error.throwError(cx)) {
         return false;
       }
+
+      // The warning reporter shouldn't clear the exception set by
+      // other errors.
+      MOZ_ASSERT_IF(hadException, cx->isExceptionPending());
     }
   }
   if (hadOverRecursed()) {
@@ -288,8 +293,9 @@ JS_PUBLIC_API bool js::CheckWasiRecursionLimit(FrontendContext* fc) {
 }
 #endif  // __wasi__
 
-FrontendContext* js::NewFrontendContext() {
-  UniquePtr<FrontendContext> fc = MakeUnique<FrontendContext>();
+FrontendContext* js::NewFrontendContext(
+    const JS::FrontendContextCreationOptions* options /* = nullptr */) {
+  UniquePtr<FrontendContext> fc = MakeUnique<FrontendContext>(options);
   if (!fc) {
     return nullptr;
   }
@@ -301,11 +307,12 @@ FrontendContext* js::NewFrontendContext() {
   return fc.release();
 }
 
-JS_PUBLIC_API FrontendContext* JS::NewFrontendContext() {
+JS_PUBLIC_API FrontendContext* JS::NewFrontendContext(
+    const FrontendContextCreationOptions* options /* = nullptr */) {
   MOZ_ASSERT(JS::detail::libraryInitState == JS::detail::InitState::Running,
              "must call JS_Init prior to creating any FrontendContexts");
 
-  return js::NewFrontendContext();
+  return js::NewFrontendContext(options);
 }
 
 void js::DestroyFrontendContext(FrontendContext* fc) { js_delete_poison(fc); }

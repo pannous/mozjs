@@ -56,7 +56,7 @@ impl SM {
         let cx = self.rt.cx();
         rooted!(&in(cx) let mut rval = UndefinedValue());
         unsafe {
-            let options = CompileOptionsWrapper::new(&cx, "test", 1);
+            let options = CompileOptionsWrapper::new(&cx, c"test".to_owned(), 1);
             evaluate_script(
                 cx,
                 HandleObject::from_raw(self.global.handle()),
@@ -67,12 +67,12 @@ impl SM {
             .unwrap();
             assert!(!JS_IsExceptionPending(cx));
             match <T as FromJSValConvertible>::from_jsval(
-                cx.raw_cx(),
+                cx,
                 rval.handle(),
                 ConversionBehavior::EnforceRange,
             ) {
                 Ok(ConversionResult::Success(t)) => Ok(t),
-                Ok(ConversionResult::Failure(e)) => panic!("{e}"),
+                Ok(ConversionResult::Failure(e)) => panic!("{}", e.to_string_lossy()),
                 Err(()) => {
                     assert!(JS_IsExceptionPending(cx));
                     JS_ClearPendingException(cx);

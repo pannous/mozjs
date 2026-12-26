@@ -16,12 +16,12 @@ const ENV_VARS: &'static [&'static str] = &[
     "AS",
     "CC",
     "CFLAGS",
-    "CLANGFLAGS",
     "CPP",
     "CPPFLAGS",
     "CXX",
     "CXXFLAGS",
     "MAKE",
+    "MOZBUILD_STATE_PATH",
     "MOZTOOLS_PATH",
     "MOZJS_ARCHIVE",
     "MOZJS_CREATE_ARCHIVE",
@@ -38,7 +38,6 @@ const SM_TARGET_ENV_VARS: &'static [&'static str] = &[
     "AS",
     "CC",
     "CFLAGS",
-    "CLANGFLAGS",
     "CPP",
     "CPPFLAGS",
     "CXX",
@@ -163,6 +162,15 @@ fn build_spidermonkey(build_dir: &Path) {
 
     let mut cmd = Command::new(&make);
 
+    // SM defaults to `~/.mozbuild` for storing state (mainly virtualenv related).
+    // We default to a directory inside the build directory instead, since cargo
+    // crates shouldn't write outside target, and it's better if `cargo clean` can
+    // cleanup these artifacts.
+    let mozbuild_state_path = env::var_os("MOZBUILD_STATE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| build_dir.join("mozbuild-state"));
+    cmd.env("MOZBUILD_STATE_PATH", &mozbuild_state_path);
+
     // Set key environment variables, such as AR, CC, CXX based on what `cc-rs`
     // would choose.
     for var_base in SM_TARGET_ENV_VARS {
@@ -209,11 +217,43 @@ fn build_spidermonkey(build_dir: &Path) {
         }
     }
 
+    let include = env::var("DEP_NORMALIZER_GLUE_INCLUDE")
+        .expect("DEP_NORMALIZER_GLUE_INCLUDE should be set by normalizer_glue");
+    write!(cppflags, "-I{} ", include.replace("\\", "/")).unwrap();
+
+    if cfg!(feature = "intl") {
+        let include = env::var("DEP_UNICODE_BIDI_FFI_INCLUDE")
+            .expect("DEP_UNICODE_BIDI_FFI_INCLUDE should be set by unicode_bidi_ffi");
+        write!(cppflags, "-I{} ", include.replace("\\", "/")).unwrap();
+        let include = env::var("DEP_PROPERTIES_GLUE_INCLUDE")
+            .expect("DEP_PROPERTIES_GLUE_INCLUDE should be set by properties_glue");
+        write!(cppflags, "-I{} ", include.replace("\\", "/")).unwrap();
+        let include = env::var("DEP_COLLATOR_GLUE_INCLUDE")
+            .expect("DEP_COLLATOR_GLUE_INCLUDE should be set by collator_glue");
+        write!(cppflags, "-I{} ", include.replace("\\", "/")).unwrap();
+        let include = env::var("DEP_LOCALE_GLUE_INCLUDE")
+            .expect("DEP_LOCALE_GLUE_INCLUDE should be set by locale_glue");
+        write!(cppflags, "-I{} ", include.replace("\\", "/")).unwrap();
+    }
+
     cppflags.push(get_cc_rs_env_os("CPPFLAGS").unwrap_or_default());
     cmd.env("CPPFLAGS", cppflags);
 
-    if let Some(makeflags) = env::var_os("CARGO_MAKEFLAGS") {
-        cmd.env("MAKEFLAGS", makeflags);
+    // With make 4.4 a new jobserver style was added, which cargo doesn't support yet.
+    // Unfortunately, the old pipe jobserver that cargo exposes, has a new bug in 4.4,
+    // which is exposed by spidermonkeys makefiles and makes compilation largely
+    // single-threaded.
+    // The workaround can be removed / adapted once cargo supports the new jobserver:
+    // <https://github.com/rust-lang/cargo/issues/13483>
+    if is_buggy_make_version() {
+        // worst-case we'll get 2xNUM_JOBS jobs, since we will have two independant job servers
+        let num_jobs = env::var("NUM_JOBS").expect("NUM_JOBS should be set by cargo");
+        cmd.arg(format!("--jobs={num_jobs}"));
+    } else {
+        // Inherit the jobserver from cargo
+        if let Some(makeflags) = env::var_os("CARGO_MAKEFLAGS") {
+            cmd.env("MAKEFLAGS", makeflags);
+        }
     }
 
     let mut cxxflags = vec![];
@@ -222,9 +262,11 @@ fn build_spidermonkey(build_dir: &Path) {
         cxxflags.push(String::from("-stdlib=libc++"));
     }
 
-    let base_cxxflags = env::var("CXXFLAGS").unwrap_or_default();
-    let mut cxxflags = cxxflags.join(" ");
-    cxxflags.push_str(&base_cxxflags);
+    if let Some(user_cxxflags) = get_cc_rs_env("CXXFLAGS").filter(|s| !s.is_empty()) {
+        // We want the user-provided CXXFLAGS after ours, since that allows overriding.
+        cxxflags.push(user_cxxflags);
+    };
+    let cxxflags = cxxflags.join(" ");
     cmd.env("CXXFLAGS", cxxflags);
 
     let cargo_manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
@@ -248,6 +290,7 @@ fn build_spidermonkey(build_dir: &Path) {
 
     if target.contains("windows") {
         let mut make_static = cc::Build::new();
+        make_static.prefer_clang_cl_over_msvc(true);
         make_static.out_dir(join_path(build_dir, "js/src/build"));
         fs::read_to_string(join_path(build_dir, "js/src/build/js_static_lib.list"))
             .unwrap()
@@ -278,23 +321,31 @@ fn cbindgen_bidi(build_dir: &Path) {
 }
 */
 
-fn build(build_dir: &Path, target: BuildTarget) {
-    let mut build = cc::Build::new();
-    build.cpp(true).file(target.path());
-
-    for flag in cc_flags(false) {
-        build.flag_if_supported(flag);
+fn is_buggy_make_version() -> bool {
+    if let Ok(output) = Command::new("gmake")
+        .arg("--help")
+        .output()
+        .or_else(|_| Command::new("make").arg("--help").output())
+    {
+        let Ok(output) = String::from_utf8(output.stdout) else {
+            println!("cargo:warning=Output from make was not valid utf-8. Can't determine version");
+            return false;
+        };
+        // --jobserver-style was added in Make 4.4, and hence can tell us if we have a version
+        // of make that is incompatible with cargos pipe jobserver (in spidermonkey).
+        output.contains("--jobserver-style")
+    } else {
+        println!("cargo:warning=Couldn't invoke make --help to determine make version");
+        false
     }
+}
+
+fn build(build_dir: &Path, target: BuildTarget) {
+    let mut build = get_common_cc(build_dir, target);
+    build.file(target.path());
 
     if let Ok(android_api) = env::var("ANDROID_API_LEVEL").as_deref() {
         build.define("__ANDROID_MIN_SDK_VERSION__", android_api);
-    }
-
-    build.flag(include_file_flag(build.get_compiler().is_like_msvc()));
-    build.flag(&js_config_path(build_dir));
-
-    for path in target.include_paths(build_dir) {
-        build.include(path);
     }
 
     build.out_dir(build_dir).compile(target.output());
@@ -313,7 +364,7 @@ fn build_bindings(build_dir: &Path, target: BuildTarget) {
     config &= !CodegenConfig::DESTRUCTORS;
     config &= !CodegenConfig::METHODS;
 
-    let mut builder = bindgen::builder()
+    let builder = bindgen::builder()
         .rust_target(minimum_rust_target())
         .header(target.path())
         // Translate every enum with the "rustified enum" strategy. We should
@@ -323,8 +374,43 @@ fn build_bindings(build_dir: &Path, target: BuildTarget) {
         .derive_partialeq(true)
         .size_t_is_usize(true)
         .enable_cxx_namespaces()
-        .with_codegen_config(config)
-        .clang_args(cc_flags(true));
+        .with_codegen_config(config);
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+
+    let mut cc_rs_builder = get_common_cc(build_dir, target);
+    cc_rs_builder.define("RUST_BINDGEN", None);
+    let is_msvc = cc_rs_builder.get_compiler().is_like_msvc();
+    if is_msvc {
+        cc_rs_builder.flag("--driver-mode=cl");
+    }
+
+    // `.cpp(true)` from cc_rs_builder will not propagate to bindgen clang-args,
+    // so we need to set it explicitly here.
+    let mut builder = if is_msvc {
+        // /TP is the equivalent of `-x c++` for msvc, but it causes `libclang` to error out.
+        // <https://learn.microsoft.com/en-us/cpp/build/reference/tc-tp-tc-tp-specify-source-file-type?view=msvc-170>
+        builder
+    } else {
+        builder.clang_args(["-x", "c++"])
+    };
+
+    let compiler = cc_rs_builder.get_compiler();
+
+    // Setting CLANG_PATH to the absolute path (when using the default c++ compiler on macos),
+    // allows bindgen to find the c++ headers (not just the system headers).
+    if env::var_os("CLANG_PATH").is_none() {
+        if target_os == "macos" && compiler.path().to_str() == Some("c++") {
+            env::set_var("CLANG_PATH", "/usr/bin/c++");
+        }
+    }
+
+    for arg in compiler.args() {
+        builder = builder.clang_arg(
+            arg.to_str()
+                .expect("Non UTF-8 compiler flag in cc::Build args"),
+        );
+    }
 
     if env::var("TARGET").unwrap().contains("wasi") {
         builder = builder
@@ -338,28 +424,6 @@ fn build_bindings(build_dir: &Path, target: BuildTarget) {
             .allowlist_file(target.path())
             .allowlist_recursively(false);
     }
-
-    for path in target.include_paths(build_dir) {
-        builder = builder.clang_args(&["-I", &path]);
-    }
-
-    if let Some(flags) = get_cc_rs_env("CXXFLAGS") {
-        for flag in flags.split_whitespace() {
-            builder = builder.clang_arg(flag);
-        }
-    }
-
-    if let Some(flags) = get_cc_rs_env("CLANGFLAGS") {
-        for flag in flags.split_whitespace() {
-            builder = builder.clang_arg(flag);
-        }
-    }
-
-    let target_env = env::var("TARGET").unwrap();
-    builder = builder.clang_args(&[
-        include_file_flag(target_env.contains("windows")),
-        &js_config_path(build_dir),
-    ]);
 
     println!(
         "Generating bindings {:?} {}.",
@@ -459,14 +523,14 @@ fn should_build_from_source() -> bool {
         true
     } else if env::var_os("MOZJS_ARCHIVE").is_some() {
         false
-    } else if env::var_os("CARGO_FEATURE_DEBUGMOZJS").is_some() {
-        println!("debug-mozjs feature is enabled. Building from source directly.");
-        true
     } else if env::var_os("CARGO_FEATURE_INTL").is_none() {
         println!("intl feature is disabled. Building from source directly.");
         true
     } else if !env::var_os("CARGO_FEATURE_JIT").is_some() {
         println!("jit feature is NOT enabled. Building from source directly.");
+        true
+    } else if env::var_os("CARGO_FEATURE_JITSPEW").is_some() {
+        println!("jitspew feature is enabled. Building from source directly.");
         true
     } else {
         false
@@ -481,79 +545,92 @@ fn minimum_rust_target() -> RustTarget {
     }
 }
 
-fn cc_flags(bindgen: bool) -> Vec<&'static str> {
-    let mut flags = Vec::new();
+fn get_common_cc(build_dir: &Path, target: BuildTarget) -> cc::Build {
+    let mut builder = cc::Build::new();
 
-    let target = env::var("TARGET").unwrap();
+    builder.prefer_clang_cl_over_msvc(true);
 
-    if target.contains("windows") {
-        if bindgen {
-            flags.push("--driver-mode=cl");
-        }
+    let target_triple = env::var("TARGET").unwrap();
 
-        flags.extend(&[
-            "-std:c++17",
-            "-Zi",
-            "-GR-",
-            "-DWIN32",
+    // Must be set before any `get_compiler()` call.
+    builder.cpp(true);
+
+    if target_triple.contains("windows") {
+        builder
+            .std("c++20")
+            .flag_if_supported("-Zi")
+            .flag_if_supported("-GR-")
+            .define("WIN32", None)
             // Don't use reinterpret_cast() in offsetof(),
             // since it's not a constant expression, so can't
             // be used in static_assert().
-            "-D_CRT_USE_BUILTIN_OFFSETOF",
-        ]);
+            .define("_CRT_USE_BUILTIN_OFFSETOF", None);
     } else {
-        flags.extend(&[
-            "-std=gnu++17",
-            "-std=c++17",
-            "-xc++",
-            "-fPIC",
-            "-fno-rtti",
-            "-fno-sized-deallocation",
-            "-Wno-c++0x-extensions",
-            "-Wno-return-type-c-linkage",
-            "-Wno-unused-parameter",
-            "-Wno-invalid-offsetof",
-            "-Wno-unused-private-field",
-        ]);
+        builder
+            .std("gnu++20")
+            .pic(true)
+            .flag_if_supported("-fno-rtti")
+            .flag_if_supported("-fno-sized-deallocation")
+            .flag_if_supported("-Wno-c++0x-extensions")
+            .flag_if_supported("-Wno-return-type-c-linkage")
+            .flag_if_supported("-Wno-unused-parameter")
+            .flag_if_supported("-Wno-invalid-offsetof")
+            .flag_if_supported("-Wno-unused-private-field");
 
         if env::var_os("CARGO_FEATURE_PROFILEMOZJS").is_some() {
-            flags.push("-fno-omit-frame-pointer");
+            builder.force_frame_pointer(true);
         }
 
-        if target.contains("wasi") {
+        if target_triple.contains("wasi") {
             // Unconditionally target p1 for now. Even if the application
             // targets p2, an adapter will take care of it.
-            flags.push("--target=wasm32-wasip1");
-            flags.push("-fvisibility=default");
+            // TODO: This looks wierd to me. As part of the cc-rs migration,
+            // we'll stick with using the raw `.flag` instead of `.target()` for
+            // now, since using `.target()` would have other side-effects too,
+            // like looking at other `<VAR>_<target>` variables (if the cargo target
+            // doesn't match `-wasip1`).
+            // Someone familiar with wasi should look into this.
+            builder
+                .flag("--target=wasm32-wasip1")
+                .flag_if_supported("-fvisibility=default");
         }
     }
 
-    flags.extend(&["-DSTATIC_JS_API", "-DRUST_BINDGEN"]);
+    // Force-include the JS header with the configure defines.
+    // This is not the same as `builder.include()`!
+    builder.flag(include_file_flag(builder.get_compiler().is_like_msvc()));
+    builder.flag(&js_config_path(build_dir));
+
+    for path in target.include_paths(build_dir) {
+        builder.include(path);
+    }
+
+    builder.define("STATIC_JS_API", None);
     if env::var_os("CARGO_FEATURE_DEBUGMOZJS").is_some() {
-        flags.extend(&["-DJS_GC_ZEAL", "-DDEBUG", "-DJS_DEBUG"]);
+        builder
+            .define("JS_GC_ZEAL", None)
+            .define("DEBUG", None)
+            .define("JS_DEBUG", None);
 
-        if !bindgen {
-            if target.contains("windows") {
-                flags.push("-Od");
-            } else {
-                flags.extend(&["-g", "-O0"]);
-            }
+        if !target_triple.contains("windows") {
+            builder.debug(true);
         }
     }
 
-    let is_apple = target.contains("apple");
-    let is_freebsd = target.contains("freebsd");
-    let is_ohos = target.contains("ohos");
-
-    if is_apple || is_freebsd || is_ohos {
-        flags.push("-stdlib=libc++");
+    if get_cc_rs_env_os("CXXSTDLIB").is_none() {
+        let is_apple = target_triple.contains("apple");
+        let is_freebsd = target_triple.contains("freebsd");
+        let is_ohos = target_triple.contains("ohos");
+        if is_apple || is_freebsd || is_ohos {
+            builder.cpp_set_stdlib("c++");
+        }
     }
 
-    if target.contains("wasi") {
-        flags.push("-D_WASI_EMULATED_GETPID");
+    if target_triple.contains("wasi") {
+        builder.define("_WASI_EMULATED_GETPID", None);
     }
 
-    flags
+    builder
 }
 
 fn include_file_flag(msvc_like: bool) -> &'static str {
@@ -686,7 +763,7 @@ fn find_make() -> OsString {
         return make;
     }
 
-    match Command::new("gmake").status() {
+    match Command::new("gmake").args(&["--version"]).status() {
         Ok(gmake) if gmake.success() => OsStr::new("gmake").to_os_string(),
         _ => OsStr::new("make").to_os_string(),
     }
@@ -804,6 +881,7 @@ impl BuildTarget {
                 "JS::dbg::Builder_Object",
                 "JS::dbg::Builder_Object_Base",
                 "JS::dbg::BuilderOrigin",
+                "JS::ExpandoAndGeneration",
                 "JS::RootedTuple",
                 "mozilla::external::AtomicRefCounted",
                 "mozilla::ProfilerStringView",
@@ -828,6 +906,7 @@ impl BuildTarget {
                 "JS::DecodeMultiStencilsOffThread",
                 "JS::DecodeStencilOffThread",
                 "JS::DescribeScriptedCaller",
+                "JS::DequeueNextMicroTask",
                 "JS::EncodeStencil",
                 "JS::FinishDecodeMultiStencilsOffThread",
                 "JS::FinishIncrementalEncoding",
@@ -890,12 +969,14 @@ impl BuildTarget {
                 "mozilla::baseprofiler::BaseProfilerProcessId",
                 "mozilla::baseprofiler::BaseProfilerThreadId",
                 "mozilla::MarkerThreadId",
+                "mozilla::ProfileChunkedBuffer",
             ],
             BuildTarget::JSGlue => &[
                 "JS::Auto.*Impl",
                 "JS::PersistentRooted.*",
                 "JS::detail::CallArgsBase.*",
                 "js::detail::UniqueSelector.*",
+                "std::unique_ptr",
                 "mozilla::BufferList",
                 "mozilla::Maybe.*",
                 "mozilla::UniquePtr.*",
@@ -959,7 +1040,7 @@ mod archive {
     pub(crate) fn compress_static_lib(build_dir: &Path) -> Result<(), std::io::Error> {
         let target = env::var("TARGET").unwrap();
         let target_dir = get_cargo_target_dir(build_dir).unwrap().display();
-        let tar_gz = File::create(format!("{}/libmozjs-{}.tar.gz", target_dir, target))?;
+        let tar_gz = File::create(format!("{}/{}", target_dir, archive()))?;
         let enc = GzEncoder::new(tar_gz, Compression::default());
         let mut tar = tar::Builder::new(enc);
 
@@ -989,18 +1070,20 @@ mod archive {
                 &mut File::open(join_path(build_dir, "gluebindings.rs"))?,
             )?;
         } else {
-            let strip_bin = get_cc_rs_env_os("STRIP").unwrap_or_else(|| "strip".into());
-            // Strip symbols from the static binary since it could bump up to 1.6GB on Linux.
-            // TODO: Maybe we could separate symbols for those who still want the debug ability.
-            // https://github.com/GabrielMajeri/separate-symbols
-            let mut strip = Command::new(strip_bin);
-            if !target.contains("apple") {
-                strip.arg("--strip-debug");
-            };
-            let status = strip
-                .arg(join_path(build_dir, "js/src/build/libjs_static.a"))
-                .status()?;
-            assert!(status.success());
+            if env::var_os("CARGO_FEATURE_DEBUGMOZJS").is_none() {
+                let strip_bin = get_cc_rs_env_os("STRIP").unwrap_or_else(|| "strip".into());
+                // Strip symbols from the static binary since it could bump up to 1.6GB on Linux.
+                // TODO: Maybe we could separate symbols for those who still want the debug ability.
+                // https://github.com/GabrielMajeri/separate-symbols
+                let mut strip = Command::new(strip_bin);
+                if !target.contains("apple") {
+                    strip.arg("--strip-debug");
+                };
+                let status = strip
+                    .arg(join_path(build_dir, "js/src/build/libjs_static.a"))
+                    .status()?;
+                assert!(status.success());
+            }
 
             // This is the static library of spidermonkey.
             tar.append_file(
@@ -1031,6 +1114,18 @@ mod archive {
         Ok(())
     }
 
+    /// Returns name of libmozjs archive
+    pub(crate) fn archive() -> String {
+        let target = env::var("TARGET").unwrap();
+        let features = if env::var_os("CARGO_FEATURE_DEBUGMOZJS").is_some() {
+            let opt_level = env::var("OPT_LEVEL").expect("OPT_LEVEL not set by cargo?");
+            format!("-debugmozjs-O{opt_level}")
+        } else {
+            "".to_string()
+        };
+        format!("libmozjs-{target}{features}.tar.gz")
+    }
+
     /// Decompress the archive of spidermonkey build to build directory.
     pub(crate) fn decompress_static_lib(
         archive: &Path,
@@ -1048,14 +1143,6 @@ mod archive {
         archive.unpack(build_dir)?;
         Ok(())
     }
-
-    static ATTESTATION_AVAILABLE: LazyLock<bool> = LazyLock::new(|| {
-        Command::new("gh")
-            .arg("attestation")
-            .arg("--help")
-            .output()
-            .is_ok_and(|output| output.status.success())
-    });
 
     enum AttestationType {
         /// Fallback to compiling from source on failure
@@ -1112,13 +1199,6 @@ mod archive {
     /// Use GitHub artifact attestation to verify the artifact is not corrupt.
     fn attest_artifact(kind: AttestationType, archive_path: &Path) -> Result<(), std::io::Error> {
         let start = Instant::now();
-        if !*ATTESTATION_AVAILABLE {
-            println!(
-                "cargo:warning=Artifact attestation enabled, but not available. \
-                     Please refer to the documentation for available values for {}",
-                ArtifactAttestation::ENV_VAR_NAME
-            );
-        }
         let mut attestation_cmd = Command::new("gh");
         attestation_cmd
             .arg("attestation")
@@ -1133,20 +1213,32 @@ mod archive {
             attestation_duration.as_millis()
         );
 
-        if let Err(output) = attestation_cmd.output() {
-            println!("cargo:warning=Failed to verify the artifact downloaded from CI: {output:?}");
-            // Remove the file so the build-script will redownload next time.
-            let _ = fs::remove_file(&archive_path).inspect_err(|e| {
-                println!("cargo:warning=Failed to delete archive: {e}");
-            });
-            match kind {
-                AttestationType::Strict => panic!("Artifact verification failed!"),
-                AttestationType::Lenient => {
-                    return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
-                }
+        match attestation_cmd.output() {
+            Ok(output) if output.status.success() => return Ok(()),
+            Err(error) => {
+                println!(
+                    "cargo:warning=Artifact attestation enabled, but not available. \
+                     Please refer to the documentation for available values for {}",
+                    ArtifactAttestation::ENV_VAR_NAME
+                );
+            }
+            Ok(output) => {
+                println!(
+                    "cargo:warning=Failed to verify the artifact downloaded from CI: {output:?}"
+                );
             }
         }
-        Ok(())
+        // Attestation failed:
+        // Remove the file so the build-script will redownload next time.
+        let _ = fs::remove_file(&archive_path).inspect_err(|e| {
+            println!("cargo:warning=Failed to delete archive: {e}");
+        });
+        match kind {
+            AttestationType::Strict => panic!("Artifact verification failed!"),
+            AttestationType::Lenient => {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+            }
+        }
     }
 
     /// Download the SpiderMonkey archive with cURL using the provided base URL. If it's None,
@@ -1154,26 +1246,36 @@ mod archive {
     pub(crate) fn download_archive(base: Option<&str>) -> Result<PathBuf, std::io::Error> {
         let base = base.unwrap_or("https://github.com/servo/mozjs/releases");
         let version = env::var("CARGO_PKG_VERSION").unwrap();
-        let target = env::var("TARGET").unwrap();
-        let archive_path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("libmozjs.tar.gz");
+        let archive_path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(&archive());
 
         if !archive_path.exists() {
             eprintln!("Trying to download prebuilt mozjs static library from Github Releases");
+
+            // Download to a temp file and move it to the final path only after the download
+            // comletes, so that a failed download won't be mistaken for archive cache.
+            // TODO: switch to `Path::with_added_extension` when we reach rust v1.91.0
+            let mut download_path = archive_path.as_os_str().to_os_string();
+            download_path.push(".download");
+
             let curl_start = Instant::now();
             if !Command::new("curl")
                 .arg("-L")
                 .arg("-f")
                 .arg("-s")
                 .arg("-o")
-                .arg(&archive_path)
+                .arg(&download_path)
                 .arg(format!(
-                    "{base}/download/mozjs-sys-v{version}/libmozjs-{target}.tar.gz"
+                    "{base}/download/mozjs-sys-v{version}/{}",
+                    archive()
                 ))
                 .status()?
                 .success()
             {
                 return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
             }
+
+            fs::rename(download_path, &archive_path)?;
+
             eprintln!(
                 "Successfully downloaded mozjs archive in {} ms",
                 curl_start.elapsed().as_millis()
@@ -1201,6 +1303,13 @@ fn join_path(base: &Path, additional: &str) -> PathBuf {
     base
 }
 
+/// Returns the value `cc-rs` would use for `var_base`.
+///
+/// See also [get_cc_rs_env_os].
+fn get_cc_rs_env(var_base: &str) -> Option<String> {
+    get_cc_rs_env_os(var_base).map(|val| val.to_str().expect("Not a valid string.").to_string())
+}
+
 /// Returns the value `cc-rs` would use for `var_base`
 ///
 /// Since we build parts of our code without cc-rs by directly invoking spidermonkey,
@@ -1208,11 +1317,6 @@ fn join_path(base: &Path, additional: &str) -> PathBuf {
 /// have the values that users of `cc-rs` would expect.
 ///
 /// Adapted from https://github.com/rust-lang/cc-rs/blob/3ba23569a623074748a3030f382afd22483555df/src/lib.rs#L3617
-fn get_cc_rs_env(var_base: &str) -> Option<String> {
-    get_cc_rs_env_os(var_base).map(|val| val.to_str().expect("Not a valid string.").to_string())
-}
-
-/// Like `get_cc_rs_env()` but returns the OsString value.
 fn get_cc_rs_env_os(var_base: &str) -> Option<OsString> {
     fn get_env(var: &str) -> Option<OsString> {
         println!("cargo:rerun-if-env-changed={}", var);

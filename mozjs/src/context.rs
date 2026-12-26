@@ -2,25 +2,23 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
  * You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
 pub use crate::jsapi::JSContext as RawJSContext;
 
-/// A wrapper for raw JSContext pointers that are strongly associated with the [Runtime] type.
+/// A wrapper for [raw JSContext pointers](RawJSContext) that are strongly associated with the [Runtime](crate::rust::Runtime) type.
 ///
 /// This type is fundamental for safe SpiderMonkey usage.
-/// Each (SpiderMonkey) function which takes `&mut JSContext` as argument can trigger GC.
-/// SpiderMonkey functions require take `&JSContext` are guaranteed to not trigger GC.
+/// Each (SpiderMonkey) function which takes [`&mut JSContext`](JSContext) as argument can trigger GC.
+/// SpiderMonkey functions that takes [`&JSContext`](JSContext) are guaranteed to not trigger GC.
 /// We must not hold any unrooted or borrowed data while calling any functions that can trigger GC.
 /// That can causes panics or UB.
-/// Such types are derived from [NoGC] token which can be though of `&JSContext`,
-/// so they are bounded to [JSContext].
+/// For cases where notion of no GC but no actual context is needed, we have [`&NoGC`](NoGC) token.
 ///
 /// ```rust
 /// use std::marker::PhantomData;
 /// use mozjs::context::*;
-/// use mozjs::jsapi::JSContext as RawJSContext;
 ///
 /// struct ShouldNotBeHoldAcrossGC<'a>(PhantomData<&'a ()>);
 ///
@@ -28,7 +26,7 @@ pub use crate::jsapi::JSContext as RawJSContext;
 ///     fn drop(&mut self) {}
 /// }
 ///
-/// fn something_that_should_not_hold_across_gc<'a>(_no_gc: &NoGC<'a>) -> ShouldNotBeHoldAcrossGC<'a> {
+/// fn something_that_should_not_hold_across_gc<'a>(_no_gc: &'a NoGC) -> ShouldNotBeHoldAcrossGC<'a> {
 ///     ShouldNotBeHoldAcrossGC(PhantomData)
 /// }
 ///
@@ -49,10 +47,8 @@ pub use crate::jsapi::JSContext as RawJSContext;
 /// }
 /// ```
 ///
-/// One cannot call any GC function, while any [NoGC] token is alive,
-/// because [NoGC] token borrows [JSContext] (`&JSContext`)
-/// and thus prevents calling any function that triggers GC,
-/// because they require exclusive access to [JSContext] (`&mut JSContext`).
+/// One cannot call any GC function, while any [`&JSContext`](JSContext) or [`&NoGC`](NoGC) is alive,
+/// because they require such functions accept [`&mut JSContext`](JSContext):
 ///
 /// ```compile_fail
 /// use std::marker::PhantomData;
@@ -65,7 +61,7 @@ pub use crate::jsapi::JSContext as RawJSContext;
 ///     fn drop(&mut self) {} // make type not trivial, or else compiler can shorten it's lifetime
 /// }
 ///
-/// fn something_that_should_not_hold_across_gc<'a>(_no_gc: &'a NoGC<'a>) -> ShouldNotBeHoldAcrossGC<'a> {
+/// fn something_that_should_not_hold_across_gc<'a>(_no_gc: &'a NoGC) -> ShouldNotBeHoldAcrossGC<'a> {
 ///     ShouldNotBeHoldAcrossGC(PhantomData)
 /// }
 ///
@@ -86,6 +82,8 @@ pub use crate::jsapi::JSContext as RawJSContext;
 /// This model is still being incrementally introduced, so there are currently some escape hatches.
 pub struct JSContext {
     pub(crate) ptr: NonNull<RawJSContext>,
+    // this is ZST, but we need it to get &mut NoGC safely
+    no_gc: NoGC,
 }
 
 impl JSContext {
@@ -97,7 +95,18 @@ impl JSContext {
     /// This in turn means that [JSContext] always needs to be passed down as an argument,
     /// but for the SpiderMonkey callbacks which provide [RawJSContext] it's safe to construct **one** from provided [RawJSContext].
     pub unsafe fn from_ptr(cx: NonNull<RawJSContext>) -> JSContext {
-        JSContext { ptr: cx }
+        JSContext {
+            ptr: cx,
+            no_gc: NoGC(()),
+        }
+    }
+
+    /// Get the `JSContext` for this thread (thin air). This should be rarely used.
+    ///
+    /// SAFETY:
+    /// - only one [JSContext] can be alive and it should not outlive [Runtime].
+    pub unsafe fn get_from_thread() -> Option<JSContext> {
+        crate::rust::Runtime::get().map(|raw_cx| unsafe { JSContext::from_ptr(raw_cx) })
     }
 
     /// Returns [NoGC] token bounded to this [JSContext].
@@ -105,8 +114,17 @@ impl JSContext {
     /// can be called while this is alive.
     #[inline]
     #[must_use]
-    pub fn no_gc<'cx>(&'cx self) -> &'cx NoGC<'cx> {
-        &NoGC(PhantomData)
+    pub fn no_gc<'cx>(&'cx self) -> &'cx NoGC {
+        &NoGC(())
+    }
+
+    /// Returns [NoGC] token bounded to this [JSContext].
+    /// No function that accepts `&mut JSContext` (read: triggers GC)
+    /// can be called while this is alive.
+    #[inline]
+    #[must_use]
+    pub fn no_gc_mut<'cx>(&'cx mut self) -> &'cx mut NoGC {
+        &mut self.no_gc
     }
 
     /// Obtain [RawJSContext] mutable pointer.
@@ -155,10 +173,57 @@ impl JSContext {
     }
 }
 
+impl AsMut<JSContext> for JSContext {
+    fn as_mut(&mut self) -> &mut JSContext {
+        self
+    }
+}
+
+impl Deref for JSContext {
+    type Target = NoGC;
+
+    /// Deref [`&JSContext`](JSContext) into [`&NoGC`](NoGC) so that
+    /// one can pass [`&JSContext`](JSContext) to functions that require [`&NoGC`](NoGC).
+    fn deref<'cx>(&'cx self) -> &'cx Self::Target {
+        self.no_gc()
+    }
+}
+
+impl DerefMut for JSContext {
+    /// Deref [`&mut JSContext`](JSContext) into [`&mut NoGC`](NoGC) so that
+    /// one can pass [`&mut JSContext`](JSContext) to functions that require [`&mut NoGC`](NoGC).
+    fn deref_mut<'cx>(&'cx mut self) -> &'cx mut Self::Target {
+        self.no_gc_mut()
+    }
+}
+
 /// Token that ensures that no GC can happen while it is alive.
 ///
-/// Each function that trigger GC require mutable access to [JSContext],
-/// so one cannot call them because [NoGC] lifetime is bounded to [JSContext].
+/// This type is similar to [`&JSContext`][JSContext],
+/// but it is used in cases where no actual context is needed.
 ///
 /// For more info and examples see [JSContext].
-pub struct NoGC<'cx>(PhantomData<&'cx ()>);
+///
+/// This type can be obtained from [JSContext] (and will be bounded to it) or constructed from thin air (unsafe).
+///
+/// ```compile_fail
+/// fn f() {
+///     // safe construction is not possible
+///     mozjs::context::NoGC(());
+/// }
+/// ```
+pub struct NoGC(()); // zero-sized type that cannot be constructed from outside
+
+impl NoGC {
+    /// Creates new NoGC token from thin air.
+    ///
+    /// This is more safe than constructing [`JSContext`] from thin air as the promise here (of no GC) is weaker,
+    /// but one should still prefer passing [`NoGC`] down as an argument.
+    ///
+    /// # Safety
+    ///
+    /// One must ensure that no [`JSContext`] or existing [`NoGC`] is alive while this [`NoGC`] is alive.
+    pub unsafe fn new() -> Self {
+        NoGC(())
+    }
+}

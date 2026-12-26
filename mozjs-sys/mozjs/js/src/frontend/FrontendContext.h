@@ -1,6 +1,4 @@
-/* -*- Mode: C++; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 2 -*-
- * vim: set ts=8 sts=2 et sw=2 tw=80:
- * This Source Code Form is subject to the terms of the Mozilla Public
+/* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
@@ -15,6 +13,7 @@
 
 #include "js/AllocPolicy.h"  // SystemAllocPolicy, AllocFunction
 #include "js/ErrorReport.h"  // JSErrorCallback, JSErrorFormatString
+#include "js/experimental/CompileScript.h"  // JS::FrontendContextCreationOptions
 #include "js/Stack.h"  // JS::NativeStackSize, JS::NativeStackLimit, JS::NativeStackLimitMax
 #include "js/Vector.h"          // Vector
 #include "vm/ErrorReporting.h"  // CompileError
@@ -66,7 +65,7 @@ class FrontendAllocator : public MallocProvider<FrontendAllocator> {
 
   void* onOutOfMemory(js::AllocFunction allocFunc, arena_id_t arena,
                       size_t nbytes, void* reallocPtr = nullptr);
-  void reportAllocationOverflow();
+  void reportAllocOverflow();
 };
 
 class FrontendContext {
@@ -115,6 +114,15 @@ class FrontendContext {
         nameCollectionPool_(nullptr),
         ownNameCollectionPool_(false),
         scriptDataTableHolder_(&js::globalSharedScriptDataTableHolder) {}
+
+  explicit FrontendContext(const JS::FrontendContextCreationOptions* options)
+      : alloc_(this),
+        nameCollectionPool_(nullptr),
+        ownNameCollectionPool_(false),
+        scriptDataTableHolder_(!options || options->shareScriptData
+                                   ? &js::globalSharedScriptDataTableHolder
+                                   : nullptr) {}
+
   ~FrontendContext();
 
   void setStackQuota(JS::NativeStackSize stackSize);
@@ -128,6 +136,8 @@ class FrontendContext {
         "Either allocateOwnedPool or setCurrentJSContext must be called");
     return *nameCollectionPool_;
   }
+
+  bool hasScriptDataTableHolder() const { return !!scriptDataTableHolder_; }
 
   js::SharedScriptDataTableHolder* scriptDataTableHolder() {
     MOZ_ASSERT(scriptDataTableHolder_);
@@ -287,7 +297,8 @@ class ManualReportFrontendContext : public FrontendContext {
 
 // Create function for FrontendContext, which is manually allocated and
 // exclusively owned.
-extern FrontendContext* NewFrontendContext();
+extern FrontendContext* NewFrontendContext(
+    const JS::FrontendContextCreationOptions* options = nullptr);
 
 // Destroy function for FrontendContext, which was allocated with
 // NewFrontendContext.

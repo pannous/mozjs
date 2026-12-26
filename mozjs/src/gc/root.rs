@@ -1,12 +1,15 @@
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
-use std::ops::Deref;
+use std::ops::{Deref, IndexMut};
 use std::ptr;
+use std::ptr::NonNull;
 
+use crate::context::NoGC;
 use crate::jsapi::{jsid, JSContext, JSFunction, JSObject, JSScript, JSString, Symbol, Value, JS};
 use mozjs_sys::jsgc::{RootKind, Rooted};
 
 use crate::jsapi::Handle as RawHandle;
+use crate::jsapi::HandleObject as RawHandleObject;
 use crate::jsapi::HandleValue as RawHandleValue;
 use crate::jsapi::MutableHandle as RawMutableHandle;
 use mozjs_sys::jsgc::IntoHandle as IntoRawHandle;
@@ -39,10 +42,11 @@ impl<'a, T: 'a + RootKind> RootedGuard<'a, T> {
     }
 
     pub fn handle(&'a self) -> Handle<'a, T> {
-        Handle::new(&self)
+        // SAFETY: A root is a marked location.
+        unsafe { Handle::from_marked_location(self.as_ptr()) }
     }
 
-    pub fn handle_mut(&mut self) -> MutableHandle<T> {
+    pub fn handle_mut(&'_ mut self) -> MutableHandle<'_, T> {
         unsafe { MutableHandle::from_marked_location(self.as_ptr()) }
     }
 
@@ -51,7 +55,56 @@ impl<'a, T: 'a + RootKind> RootedGuard<'a, T> {
         unsafe { (&raw mut (*self.root).data) }
     }
 
+    /// Obtains a reference to the value pointed to by this handle.
+    /// While this reference is alive, no GC can occur, because of the `_no_gc` argument:
+    ///
+    /// ```compile_fail
+    /// use mozjs::context::*;
+    /// use mozjs::jsapi::JSObject;
+    /// use mozjs::rooted;
+    ///
+    /// fn gc(cx: &mut JSContext) {}
+    ///
+    /// fn f(cx: &mut JSContext, obj: *mut JSObject) {
+    ///     rooted!(&in(cx) let mut root = obj);
+    ///     let r = root.as_ref(cx);
+    ///     gc(cx); // cannot call gc while r (thus cx borrow) is alive
+    ///     drop(r); // otherwise rust automatically drops r before gc call
+    /// }
+    /// ```
+    pub fn as_ref<'s: 'r, 'cx: 'r, 'r>(&'s self, _no_gc: &'cx NoGC) -> &'r T
+    where
+        'a: 's,
+    {
+        unsafe { &*(self.as_ptr()) }
+    }
+
+    /// Obtains a reference to the value pointed to by this handle.
+    /// While this reference is alive, no GC can occur, because of the `_no_gc` argument:
+    ///
+    /// ```compile_fail
+    /// use mozjs::context::*;
+    /// use mozjs::jsapi::JSObject;
+    /// use mozjs::rooted;
+    ///
+    /// fn gc(cx: &mut JSContext) {}
+    ///
+    /// fn f(cx: &mut JSContext, obj: *mut JSObject) {
+    ///     rooted!(&in(cx) let mut root = obj);
+    ///     let r = root.as_mut_ref(cx);
+    ///     gc(cx); // cannot call gc while r (thus cx borrow) is alive
+    ///     drop(r); // otherwise rust automatically drops r before gc call
+    /// }
+    /// ```
+    pub fn as_mut_ref<'s: 'r, 'cx: 'r, 'r>(&'s mut self, _no_gc: &'cx NoGC) -> &'r mut T
+    where
+        'a: 's,
+    {
+        unsafe { &mut *(self.as_ptr()) }
+    }
+
     /// Safety: GC must not run during the lifetime of the returned reference.
+    /// Prefer using [`RootedGuard::as_mut_ref`] instead.
     pub unsafe fn as_mut<'b>(&'b mut self) -> &'b mut T
     where
         'a: 'b,
@@ -82,8 +135,50 @@ where
     }
 }
 
+impl<'a, T> RootedGuard<'a, Vec<T>>
+where
+    Vec<T>: RootKind,
+{
+    pub fn push(&mut self, value: T) {
+        // Safety: No GC occurs during this call
+        unsafe { self.as_mut().push(value) }
+    }
+
+    pub fn extend(&mut self, iterator: impl Iterator<Item = T>) {
+        // Safety: No GC occurs during this call
+        unsafe { self.as_mut().extend(iterator) }
+    }
+
+    pub fn set_index(&mut self, index: usize, value: T) {
+        // Safety: No GC occurs during this call
+        unsafe {
+            *self.as_mut().index_mut(index) = value;
+        }
+    }
+
+    pub fn handle_at(&'_ self, index: usize) -> Handle<'_, T> {
+        assert!(index < self.len());
+        // Safety: Values within this rooted vector are traced.
+        unsafe { Handle::from_marked_location(self.deref().as_ptr().add(index)) }
+    }
+
+    pub fn handle_mut_at(&'_ mut self, index: usize) -> MutableHandle<'_, T> {
+        assert!(index < self.len());
+        // Safety: Values within this rooted vector are traced.
+        unsafe { MutableHandle::from_marked_location(self.as_mut().as_mut_ptr().add(index)) }
+    }
+
+    pub fn take(&'_ mut self) -> Vec<T> {
+        // Safety: No GC can run during this call.
+        std::mem::take(unsafe { self.as_mut() })
+    }
+}
+
 impl<'a, T: 'a + RootKind> Deref for RootedGuard<'a, T> {
     type Target = T;
+
+    /// This is unsound and will be removed eventually.
+    /// Use [`RootedGuard::as_ref`] instead.
     fn deref(&self) -> &T {
         unsafe { &(*self.root).data }
     }
@@ -112,7 +207,8 @@ impl<'a, const N: usize> From<&RootedGuard<'a, ValueArray<N>>> for JS::HandleVal
 }
 
 pub struct Handle<'a, T: 'a> {
-    pub(crate) ptr: &'a T,
+    pub(crate) ptr: NonNull<T>,
+    pub(crate) _phantom: PhantomData<&'a T>,
 }
 
 impl<T> Clone for Handle<'_, T> {
@@ -128,7 +224,7 @@ impl<T> Copy for Handle<'_, T> {}
     crown::unrooted_must_root_lint::allow_unrooted_interior
 )]
 pub struct MutableHandle<'a, T: 'a> {
-    pub(crate) ptr: *mut T,
+    pub(crate) ptr: NonNull<T>,
     anchor: PhantomData<&'a mut T>,
 }
 
@@ -153,15 +249,40 @@ impl<'a, T> Handle<'a, T> {
     where
         T: Copy,
     {
-        *self.ptr
+        unsafe { *self.ptr.as_ptr() }
     }
 
-    pub(crate) fn new(ptr: &'a T) -> Self {
-        Handle { ptr }
+    /// Obtains a reference to the value pointed to by this handle.
+    /// While this reference is alive, no GC can occur, because of the `_no_gc` argument:
+    ///
+    /// ```compile_fail
+    /// use mozjs::context::*;
+    /// use mozjs::jsapi::JSObject;
+    /// use mozjs::rooted;
+    ///
+    ///
+    /// fn gc(cx: &mut JSContext) {}
+    ///
+    /// fn f(cx: &mut JSContext, obj: *mut JSObject) {
+    ///     rooted!(&in(cx) let mut root = obj);
+    ///     let handle = root.handle();
+    ///     let r = handle.as_ref(cx);
+    ///     gc(cx); // cannot call gc while r (thus cx borrow) is alive
+    ///     drop(r); // otherwise rust automatically drops r before gc call
+    /// }
+    /// ```
+    pub fn as_ref<'s: 'r, 'cx: 'r, 'r>(&'s self, _no_gc: &'cx NoGC) -> &'r T
+    where
+        'a: 's,
+    {
+        unsafe { self.ptr.as_ref() }
     }
 
     pub unsafe fn from_marked_location(ptr: *const T) -> Self {
-        Handle::new(&*ptr)
+        Handle {
+            ptr: NonNull::new(ptr as *mut T).unwrap(),
+            _phantom: PhantomData,
+        }
     }
 
     pub unsafe fn from_raw(handle: RawHandle<T>) -> Self {
@@ -172,71 +293,121 @@ impl<'a, T> Handle<'a, T> {
 impl<'a, T> IntoRawHandle for Handle<'a, T> {
     type Target = T;
     fn into_handle(self) -> RawHandle<T> {
-        unsafe { RawHandle::from_marked_location(self.ptr) }
+        unsafe { RawHandle::from_marked_location(self.ptr.as_ptr()) }
     }
 }
 
 impl<'a, T> IntoRawHandle for MutableHandle<'a, T> {
     type Target = T;
     fn into_handle(self) -> RawHandle<T> {
-        unsafe { RawHandle::from_marked_location(self.ptr) }
+        unsafe { RawHandle::from_marked_location(self.ptr.as_ptr()) }
     }
 }
 
 impl<'a, T> IntoRawMutableHandle for MutableHandle<'a, T> {
     fn into_handle_mut(self) -> RawMutableHandle<T> {
-        unsafe { RawMutableHandle::from_marked_location(self.ptr) }
+        unsafe { RawMutableHandle::from_marked_location(self.ptr.as_ptr()) }
     }
 }
 
 impl<'a, T> Deref for Handle<'a, T> {
     type Target = T;
 
+    /// This is unsound and will be removed eventually.
+    /// Use [`Handle::as_ref`] instead.
     fn deref(&self) -> &T {
-        self.ptr
+        unsafe { self.ptr.as_ref() }
     }
 }
 
 impl<'a, T> MutableHandle<'a, T> {
     pub unsafe fn from_marked_location(ptr: *mut T) -> Self {
-        MutableHandle::new(&mut *ptr)
+        Self {
+            ptr: NonNull::new(ptr).unwrap(),
+            anchor: PhantomData,
+        }
     }
 
     pub unsafe fn from_raw(handle: RawMutableHandle<T>) -> Self {
         MutableHandle::from_marked_location(handle.ptr)
     }
 
-    pub fn handle(&self) -> Handle<T> {
-        unsafe { Handle::new(&*self.ptr) }
-    }
-
-    pub(crate) fn new(ptr: &'a mut T) -> Self {
-        Self {
-            ptr,
-            anchor: PhantomData,
-        }
+    pub fn handle(&self) -> Handle<'a, T> {
+        // SAFETY: This mutable handle was already derived from a marked location.
+        unsafe { Handle::from_marked_location(self.ptr.as_ptr()) }
     }
 
     pub fn get(&self) -> T
     where
         T: Copy,
     {
-        unsafe { *self.ptr }
+        unsafe { *self.ptr.as_ptr() }
     }
 
     pub fn set(&mut self, v: T)
     where
         T: Copy,
     {
-        unsafe { *self.ptr = v }
+        unsafe { *self.ptr.as_mut() = v }
+    }
+
+    /// Obtains a reference to the value pointed to by this handle.
+    /// While this reference is alive, no GC can occur, because of the `_no_gc` argument:
+    ///
+    /// ```compile_fail
+    /// use mozjs::context::*;
+    /// use mozjs::jsapi::JSObject;
+    /// use mozjs::rooted;
+    ///
+    /// fn gc(cx: &mut JSContext) {}
+    ///
+    /// fn f(cx: &mut JSContext, obj: *mut JSObject) {
+    ///     rooted!(&in(cx) let mut root = obj);
+    ///     let handle = root.handle_mut();
+    ///     let r = handle.as_ref(cx);
+    ///     gc(cx); // cannot call gc while r (thus cx borrow) is alive
+    ///     drop(r); // otherwise rust automatically drops r before gc call
+    /// }
+    /// ```
+    pub fn as_ref<'s: 'r, 'cx: 'r, 'r>(&'s self, _no_gc: &'cx NoGC) -> &'r T
+    where
+        'a: 's,
+    {
+        unsafe { self.ptr.as_ref() }
+    }
+
+    /// Obtains a reference to the value pointed to by this handle.
+    /// While this reference is alive, no GC can occur, because of the `_no_gc` argument:
+    ///
+    /// ```compile_fail
+    /// use mozjs::context::*;
+    /// use mozjs::jsapi::JSObject;
+    /// use mozjs::rooted;
+    ///
+    /// fn gc(cx: &mut JSContext) {}
+    ///
+    /// fn f(cx: &mut JSContext, obj: *mut JSObject) {
+    ///     rooted!(&in(cx) let mut root = obj);
+    ///     let mut handle = root.handle_mut();
+    ///     let r = handle.as_mut_ref(cx);
+    ///     gc(cx); // cannot call gc while r (thus cx borrow) is alive
+    ///     drop(r); // otherwise rust automatically drops r before gc call
+    /// }
+    /// ```
+    pub fn as_mut_ref<'s: 'r, 'cx: 'r, 'r>(&'s mut self, _no_gc: &'cx NoGC) -> &'r mut T
+    where
+        'a: 's,
+    {
+        unsafe { self.ptr.as_mut() }
     }
 
     /// Safety: GC must not run during the lifetime of the returned reference.
+    /// Use [`MutableHandle::as_mut_ref`] instead.
     pub unsafe fn as_mut<'b>(&'b mut self) -> &'b mut T
     where
         'a: 'b,
     {
-        &mut *(self.ptr)
+        self.ptr.as_mut()
     }
 
     /// Creates a copy of this object, with a shorter lifetime, that holds a
@@ -258,10 +429,6 @@ impl<'a, T> MutableHandle<'a, T> {
             anchor: PhantomData,
         }
     }
-
-    pub(crate) fn raw(&mut self) -> RawMutableHandle<T> {
-        unsafe { RawMutableHandle::from_marked_location(self.ptr) }
-    }
 }
 
 impl<'a, T> MutableHandle<'a, Option<T>> {
@@ -274,8 +441,10 @@ impl<'a, T> MutableHandle<'a, Option<T>> {
 impl<'a, T> Deref for MutableHandle<'a, T> {
     type Target = T;
 
+    /// This is unsound and will be removed eventually.
+    /// Use [`MutableHandle::as_ref`] instead.
     fn deref(&self) -> &T {
-        unsafe { &*self.ptr }
+        unsafe { self.ptr.as_ref() }
     }
 }
 
@@ -289,10 +458,8 @@ impl HandleValue<'static> {
     }
 }
 
-const ConstNullValue: *mut JSObject = ptr::null_mut();
-
 impl<'a> HandleObject<'a> {
     pub fn null() -> Self {
-        unsafe { HandleObject::from_marked_location(&ConstNullValue) }
+        unsafe { Self::from_raw(RawHandleObject::null()) }
     }
 }

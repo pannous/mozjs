@@ -33,7 +33,7 @@ fn enumerate() {
         ));
 
         rooted!(&in(context) let mut rval = UndefinedValue());
-        let options = CompileOptionsWrapper::new(&context, "test", 1);
+        let options = CompileOptionsWrapper::new(&context, c"test".to_owned(), 1);
         assert!(evaluate_script(
             context,
             global.handle(),
@@ -45,7 +45,7 @@ fn enumerate() {
         assert!(rval.is_object());
 
         rooted!(&in(context) let object = rval.to_object());
-        let mut ids = IdVector::new(context.raw_cx());
+        let mut ids = IdVector::new(context);
         assert!(GetPropertyKeys(
             context,
             object.handle().into(),

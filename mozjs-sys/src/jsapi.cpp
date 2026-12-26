@@ -24,6 +24,7 @@
 #include "js/MemoryMetrics.h"
 #include "js/Modules.h"
 #include "js/Object.h"
+#include "js/Prefs.h"
 #include "js/Promise.h"
 #include "js/PropertySpec.h"
 #include "js/Proxy.h"
@@ -40,11 +41,13 @@
 #include "js/Utility.h"
 #include "js/Warnings.h"
 #include "js/WasmModule.h"
+#include "js/experimental/CompileScript.h"
 #include "js/experimental/JSStencil.h"
 #include "js/experimental/JitInfo.h"
 #include "js/experimental/TypedData.h"
 #include "js/friend/DOMProxy.h"
 #include "js/friend/ErrorMessages.h"
+#include "js/friend/MicroTask.h"
 #include "js/friend/WindowProxy.h"
 #include "js/shadow/Object.h"
 #include "js/shadow/Shape.h"
@@ -170,6 +173,10 @@ bool JS_ForOfIteratorInit(
 bool JS_ForOfIteratorNext(JS::ForOfIterator* iterator,
                           JS::MutableHandleValue val, bool* done) {
   return iterator->next(val, done);
+}
+
+bool JS_ForOfIteratorValueIsIterable(const JS::ForOfIterator* iterator) {
+  return iterator->valueIsIterable();
 }
 
 // These functions are only intended for use in testing,

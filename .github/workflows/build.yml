@@ -6,7 +6,7 @@ on:
       rust_version:
         required: false
         # Keep the default in sync with `rust-toolchain.toml` and servo's MSRV!
-        default: "1.85.0"
+        default: "1.88.0"
         type: string
       verify_artifacts:
         required: false
@@ -28,9 +28,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        features: ["debugmozjs", '""']
+        features: ["debugmozjs", ""]
         platform:
-          - { target: aarch64-apple-darwin, os: macos-14 }
+          - { target: aarch64-apple-darwin, os: macos-15 }
           - { target: x86_64-apple-darwin, os: macos-15-intel }
     runs-on: ${{ matrix.platform.os }}
     env:
@@ -38,13 +38,13 @@ jobs:
       CCACHE: sccache
       SCCACHE_GHA_ENABLED: "true"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Install deps
         run: |
-          brew install llvm yasm
+          brew install llvm@22 yasm
       - uses: dtolnay/rust-toolchain@master
         id: toolchain
         with:
@@ -52,46 +52,69 @@ jobs:
           components: "rustfmt"
       - name: Run sccache-cache
         uses: mozilla-actions/sccache-action@v0.0.9
-      - name: Build
-        run: |
-          cargo +${{ steps.toolchain.outputs.name }} build --verbose --features ${{ matrix.features }}
-          cargo +${{ steps.toolchain.outputs.name }} test --tests --examples --verbose --features ${{ matrix.features }}
-      - name: Upload artifact
-        if: ${{ matrix.features != 'debugmozjs' && env.NEW_RUST_CHECK == 'false' }}
-        uses: actions/upload-artifact@v4
+        # The sccache 0.13.0 release is missing intel mac builds
+        # see <https://github.com/mozilla/sccache/issues/2554>
         with:
-          path: ./target/libmozjs-${{ matrix.platform.target }}.tar.gz
-          name: libmozjs-${{ matrix.platform.target }}.tar.gz
+          version: "v0.12.0"
+      - name: Build
+        # Build the debug-mozjs prebuilt artifact with -O3 (matching the
+        # `checked-release` profile in servo) so that we have a fast prebuilt version with
+        # debug assertions for running WPT in servo with debug-mozjs.
+        env:
+          DEBUGMOZJS_OPT: ${{ matrix.features == 'debugmozjs' && '--config profile.dev.package.mozjs_sys.opt-level=3' || '' }}
+        run: |
+          cargo +${{ steps.toolchain.outputs.name }} build --verbose --features "${{ matrix.features }}" ${{ env.DEBUGMOZJS_OPT }}
+          cargo +${{ steps.toolchain.outputs.name }} test --tests --examples --verbose --features "${{ matrix.features }}" ${{ env.DEBUGMOZJS_OPT }}
+      - name: Upload artifact
+        if: ${{ env.NEW_RUST_CHECK == 'false' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: ./target/libmozjs-${{ matrix.platform.target }}${{ matrix.features && '-debugmozjs-O3' || '' }}.tar.gz
+          name: libmozjs-${{ matrix.platform.target }}${{ matrix.features && '-debugmozjs-O3' || '' }}.tar.gz
 
   linux:
     env:
       RUSTC_WRAPPER: "sccache"
       CCACHE: sccache
       SCCACHE_GHA_ENABLED: "true"
-    runs-on: ubuntu-22.04 # Needed for artifacts to work on older systems (due to glibc)
     strategy:
       fail-fast: false
       matrix:
-        features: ["debugmozjs", '""']
+        features: ["debugmozjs", ""]
+        platform:
+          - { target: aarch64-unknown-linux-gnu, image: ubuntu-22.04-arm }
+          - { target: x86_64-unknown-linux-gnu, image: ubuntu-22.04 }
+    runs-on: ${{ matrix.platform.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          large-packages: false
+          swap-storage: false
       - uses: dtolnay/rust-toolchain@master
         id: toolchain
         with:
           toolchain: ${{ inputs.rust_version }}
           components: "rustfmt"
-      - run: sudo apt update && sudo apt install -y llvm
-        # needed to work around bindgen bug. The version here should match the default clang version on ubuntu-22.04
-      - name: Set LIBCLANG_PATH env
-        run: echo "LIBCLANG_PATH=/usr/lib/llvm-14/lib" >> $GITHUB_ENV
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "20.1"
+          directory: ${{ runner.temp }}/llvm
+      - name: Set LIBCLANG_PATH
+        run: echo "LIBCLANG_PATH=${LLVM_PATH}/lib" >> $GITHUB_ENV
       - name: Run sccache-cache
         uses: mozilla-actions/sccache-action@v0.0.9
       - name: Build
         # doc tests on mozjs_sys fail because they include stuff from SpiderMonkey
+        env:
+          DEBUGMOZJS_OPT: ${{ matrix.features == 'debugmozjs' && '--config profile.dev.package.mozjs_sys.opt-level=3' || '' }}
         run: |
-          cargo +${{ steps.toolchain.outputs.name }} build --verbose --features ${{ matrix.features }}
-          cargo +${{ steps.toolchain.outputs.name }} test --tests --examples --verbose --features ${{ matrix.features }}
-          cargo +${{ steps.toolchain.outputs.name }} test --doc -p mozjs --verbose --features ${{ matrix.features }}
+          cargo +${{ steps.toolchain.outputs.name }} build --verbose --features "${{ matrix.features }}" ${{ env.DEBUGMOZJS_OPT }}
+          cargo +${{ steps.toolchain.outputs.name }} test --tests --examples --verbose --features "${{ matrix.features }}" ${{ env.DEBUGMOZJS_OPT }}
+          cargo +${{ steps.toolchain.outputs.name }} test -p mozjs --doc --verbose --features "${{ matrix.features }}" ${{ env.DEBUGMOZJS_OPT }}
       - name: Check wrappers integrity
         # we generate wrappers only without debugmozjs
         if: ${{ matrix.features != 'debugmozjs' }}
@@ -102,19 +125,24 @@ jobs:
           git diff --staged --no-ext-diff --exit-code
 
       - name: Upload artifact
-        if: ${{ matrix.features != 'debugmozjs'  && env.NEW_RUST_CHECK == 'false' }}
-        uses: actions/upload-artifact@v4
+        if: ${{ env.NEW_RUST_CHECK == 'false' }}
+        uses: actions/upload-artifact@v7
         with:
-          path: ./target/libmozjs-x86_64-unknown-linux-gnu.tar.gz
-          name: libmozjs-x86_64-unknown-linux-gnu.tar.gz
+          path: ./target/libmozjs-${{matrix.platform.target }}${{ matrix.features && '-debugmozjs-O3' || '' }}.tar.gz
+          name: libmozjs-${{matrix.platform.target }}${{ matrix.features && '-debugmozjs-O3' || '' }}.tar.gz
 
   windows:
-    runs-on: windows-latest
+    runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
-        features: ["debugmozjs", '""']
-        target: ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+        features: ["debugmozjs", ""]
+        platform:
+          # Note: the image should be kept in sync with the servo image,
+          # otherwise there might be ABI issues with the prebuilt mozjs
+          # if the VS major changes.
+          - { target: x86_64-pc-windows-msvc, os: windows-2022 }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
     env:
       LINKER: "lld-link.exe"
       CC: "clang-cl"
@@ -123,44 +151,38 @@ jobs:
       CCACHE: sccache
       SCCACHE_GHA_ENABLED: "true"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
         id: toolchain
         with:
           toolchain: ${{ inputs.rust_version }}
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.platform.target }}
           components: "rustfmt"
       - name: Install deps
         run: |
           curl -SL "https://github.com/servo/servo-build-deps/releases/download/msvc-deps/moztools-4.0.zip" --create-dirs -o target/dependencies/moztools.zip
-          cd target/dependencies && unzip -qo moztools.zip -d .
-      - name: Install LLVM 19
-        run: |
-          # MSVC has headers that require clang-19.
-          # remove when windows runner updates to llvm 19
-          iwr -useb get.scoop.sh -outfile 'install.ps1'
-          .\install.ps1 -RunAsAdmin
-          scoop install llvm@19.1.7 --global
-          # Prepend to path so we override the default LLVM installation in priority
-          echo "C:\ProgramData\scoop\apps\llvm\current\bin;" + (Get-Content $env:GITHUB_PATH -Raw) | Set-Content $env:GITHUB_PATH
+          cd target/dependencies && 7z x -y -bso0 -bsp0 moztools.zip
       - name: Run sccache-cache
         uses: mozilla-actions/sccache-action@v0.0.9
       - name: Build Windows
         shell: cmd
+        env:
+          DEBUGMOZJS_OPT: ${{ matrix.features == 'debugmozjs' && '--config profile.dev.package.mozjs_sys.opt-level=3' || '' }}
         run: |
-          cargo +${{ steps.toolchain.outputs.name }} build --verbose --target ${{ matrix.target }} --features ${{ matrix.features }}
+          cargo +${{ steps.toolchain.outputs.name }} build --verbose --target ${{ matrix.platform.target }} --features "${{ matrix.features }}" ${{ env.DEBUGMOZJS_OPT }}
       - name: Test Windows
-        if: ${{ !contains(matrix.target, 'aarch64') }}
         shell: cmd
+        env:
+          DEBUGMOZJS_OPT: ${{ matrix.features == 'debugmozjs' && '--config profile.dev.package.mozjs_sys.opt-level=3' || '' }}
         run: |
-          cargo +${{ steps.toolchain.outputs.name }} test --tests --examples --verbose --target ${{ matrix.target }} --features ${{ matrix.features }}
+          cargo +${{ steps.toolchain.outputs.name }} test --tests --examples --verbose --target ${{ matrix.platform.target }} --features "${{ matrix.features }}" ${{ env.DEBUGMOZJS_OPT }}
 
       - name: Upload artifact
-        if: ${{ !contains(matrix.target, 'aarch64') && matrix.features != 'debugmozjs' && env.NEW_RUST_CHECK == 'false' }}
-        uses: actions/upload-artifact@v4
+        if: ${{ env.NEW_RUST_CHECK == 'false' }}
+        uses: actions/upload-artifact@v7
         with:
-          path: ./target/${{ matrix.target }}/libmozjs-x86_64-pc-windows-msvc.tar.gz
-          name: libmozjs-x86_64-pc-windows-msvc.tar.gz
+          path: ./target/${{ matrix.platform.target }}/libmozjs-${{ matrix.platform.target }}${{ matrix.features && '-debugmozjs-O3' || '' }}.tar.gz
+          name: libmozjs-${{ matrix.platform.target }}${{ matrix.features && '-debugmozjs-O3' || '' }}.tar.gz
 
   android:
     runs-on: ubuntu-latest
@@ -174,12 +196,17 @@ jobs:
             "x86_64-linux-android",
           ]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      # host compiler needs to be new enough
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "20.1"
       - name: Install NDK
         uses: nttld/setup-ndk@v1
         id: setup-ndk
         with:
-          ndk-version: r28b
+          ndk-version: r29
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         id: toolchain
@@ -193,7 +220,7 @@ jobs:
         run: |
           ./android-build cargo +${{ steps.toolchain.outputs.name }} build --target="${{ matrix.target }}"
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: ${{ env.NEW_RUST_CHECK == 'false' }}
         with:
           path: ./target/libmozjs-${{ matrix.target }}.tar.gz
@@ -201,18 +228,20 @@ jobs:
 
   ohos:
     name: "OpenHarmony"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         target: ["aarch64-unknown-linux-ohos", "x86_64-unknown-linux-ohos"]
-        features: [ "", "--features debugmozjs"]
+        features: ["", "--features debugmozjs"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Setup OpenHarmony SDK
         id: setup_sdk
-        uses: openharmony-rs/setup-ohos-sdk@v0.2
+        uses: openharmony-rs/setup-ohos-sdk@v1.0
         with:
-          version: "5.0.2"
+          version: "6.1"
+      - name: Install cargo-ohos
+        run: cargo install cargo-ohos@0.3.4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         id: toolchain
@@ -221,18 +250,22 @@ jobs:
           targets: ${{ matrix.target }}
           components: "rustfmt"
       - name: Build (arch ${{ matrix.target }} )
-        env:
+        env: &build_ohos_env
           OHOS_SDK_NATIVE: ${{ steps.setup_sdk.outputs.ohos_sdk_native }}
+          # Use a prebuilt version of clang-19 for ohos, instead of the SDK,
+          # since the SDK clang is too old.
+          CARGO_OHOS_DOWNLOAD_PREBUILT: "19"
         run: |
-          ./ohos-build cargo +${{ steps.toolchain.outputs.name }} build --target="${{ matrix.target }}" ${{ matrix.features }}
+          cargo +${{ steps.toolchain.outputs.name }} ohos build  --target="${{ matrix.target }}" ${{ matrix.features }}
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: ${{ env.NEW_RUST_CHECK == 'false' && matrix.features == '' }}
         with:
           path: ./target/libmozjs-${{ matrix.target }}.tar.gz
           name: libmozjs-${{ matrix.target }}.tar.gz
       - name: Test linking (build unit-tests)
-        run: ./ohos-build cargo +${{ steps.toolchain.outputs.name }} build --target="${{ matrix.target }}" ${{ matrix.features }} --tests
+        env: *build_ohos_env
+        run: cargo +${{ steps.toolchain.outputs.name }} ohos build --target="${{ matrix.target }}" ${{ matrix.features }} --tests
 
   wasi:
     name: wasm32-${{ matrix.target }}
@@ -244,12 +277,17 @@ jobs:
           - wasip1
           - wasip2
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      # host compiler needs to be new enough
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: "20.1"
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         id: toolchain
         with:
-          toolchain: "1.85.0"
+          toolchain: "1.88.0"
           targets: "wasm32-${{ matrix.target }}"
           components: "rustfmt"
       - uses: bytecodealliance/actions/wasmtime/setup@v1
@@ -272,37 +310,16 @@ jobs:
         env:
           WASI_SDK_PATH: "/tmp/wasi-sdk"
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: ${{ env.NEW_RUST_CHECK == 'false' }}
         with:
           path: ./target/libmozjs-wasm32-${{ matrix.target }}.tar.gz
           name: libmozjs-wasm32-${{ matrix.target }}.tar.gz
 
-  linux-cross-compile:
-    name: linux (${{ matrix.target }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - aarch64-unknown-linux-gnu
-          - armv7-unknown-linux-gnueabihf
-    container: ghcr.io/servo/cross-${{ matrix.target }}:main
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-        id: toolchain
-        with:
-          toolchain: ${{ inputs.rust_version }}
-          targets: ${{ matrix.target }}
-          components: "rustfmt"
-      - run: cargo +${{ steps.toolchain.outputs.name }} test --tests --examples --target ${{ matrix.target }}
-
   integrity:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 1
       - uses: dtolnay/rust-toolchain@master
@@ -315,17 +332,17 @@ jobs:
       - name: Check C++ formatting
         uses: jidicula/clang-format-action@v4.11.0
         with:
-          clang-format-version: "18"
+          clang-format-version: "20"
           exclude-regex: mozjs-sys\/mozjs
       - name: Get mozjs
         run: |
-          bash ./mozjs-sys/etc/get_mozjs.sh
+          python3 ./mozjs-sys/etc/get_mozjs.py
       - name: Apply patch
         run: |
           python3 ./mozjs-sys/etc/update.py --no-commit mozjs.tar.xz
           # Run `git add` here to force CRLF converted into LF
           # so that we can check diff properly in next run
-          git add --all mozjs-sys
+          git add --all mozjs-sys mozjs-extracted-crates
       - name: Check patch integrity
         working-directory: ./mozjs-sys
         # Because we've added files in previous run, we need to
@@ -376,7 +393,7 @@ jobs:
     if: ${{  inputs.verify_artifacts && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     uses: ./.github/workflows/release-check.yml
     with:
-      release-tag: ''
+      release-tag: ""
       rust_version: ${{ inputs.rust_version }}
 
   build_result:
@@ -386,7 +403,6 @@ jobs:
       [
         "android",
         "linux",
-        "linux-cross-compile",
         "mac",
         "ohos",
         "windows",
